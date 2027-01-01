@@ -8,7 +8,7 @@ COPY agent_harness ./agent_harness
 COPY frontend ./frontend
 
 RUN pip install --upgrade pip \
- && pip install .
+ && pip install ".[redis,otel]"
 
 RUN useradd -m harness \
  && mkdir -p /data/sessions \

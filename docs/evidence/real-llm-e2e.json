@@ -25,28 +25,33 @@
       "deepagents": true
     },
     "auth_required": true,
+    "auth_mode": "static_token",
+    "store_backend": "jsonl",
+    "rag_enabled": false,
+    "otel_enabled": false,
+    "tls_enabled": false,
     "pending_approvals": 0
   },
   "turn_tool": {
     "id": "v1",
     "result": {
-      "run_id": "run_5a12f6e93ff84ddb",
+      "run_id": "run_14159bf26bf24fc9",
       "session_id": "verify-real-1",
-      "text": "现在是2027年1月1日4时16分34秒。",
+      "text": "现在是2027年1月1日13时22分05秒。",
       "rounds": 2,
       "tool_calls_made": 1,
       "compacted": false,
       "cancelled": false,
       "error": "",
       "prompt_tokens": 884,
-      "completion_tokens": 36,
-      "cost_ms": 1772
+      "completion_tokens": 37,
+      "cost_ms": 2836
     }
   },
   "turn_memory_set": {
     "id": "v1",
     "result": {
-      "run_id": "run_6313248675e64a6f",
+      "run_id": "run_4cdfbf8651484297",
       "session_id": "verify-real-1",
       "text": "已记住，您叫小明。",
       "rounds": 2,
@@ -54,15 +59,15 @@
       "compacted": false,
       "cancelled": false,
       "error": "",
-      "prompt_tokens": 1076,
+      "prompt_tokens": 1078,
       "completion_tokens": 39,
-      "cost_ms": 1709
+      "cost_ms": 1944
     }
   },
   "turn_memory_ask": {
     "id": "v1",
     "result": {
-      "run_id": "run_aaf638c80b9c45c2",
+      "run_id": "run_c873631b60bd4c0f",
       "session_id": "verify-real-1",
       "text": "小明",
       "rounds": 1,
@@ -70,9 +75,9 @@
       "compacted": false,
       "cancelled": false,
       "error": "",
-      "prompt_tokens": 590,
+      "prompt_tokens": 591,
       "completion_tokens": 2,
-      "cost_ms": 800
+      "cost_ms": 940
     }
   },
   "metrics": {
@@ -82,27 +87,72 @@
       "agent_harness_tool_calls_total": 2
     },
     "tokens": {
-      "prompt": 2550,
-      "completion": 77
+      "prompt": 2553,
+      "completion": 78
     },
     "durations": {
       "agent_harness_model_seconds": {
         "count": 5,
-        "avg_ms": 637.9,
-        "p95_ms": 721.7,
-        "max_ms": 721.7
+        "avg_ms": 905.9,
+        "p95_ms": 1674.6,
+        "max_ms": 1674.6,
+        "sum_ms": 4529.7,
+        "buckets": {
+          "10.0": 0,
+          "25.0": 0,
+          "50.0": 0,
+          "100.0": 0,
+          "250.0": 0,
+          "500.0": 0,
+          "1000.0": 4,
+          "2500.0": 5,
+          "5000.0": 5,
+          "10000.0": 5,
+          "30000.0": 5,
+          "+Inf": 5
+        }
       },
       "agent_harness_tool_seconds": {
         "count": 2,
         "avg_ms": 0.1,
         "p95_ms": 0.1,
-        "max_ms": 0.1
+        "max_ms": 0.1,
+        "sum_ms": 0.3,
+        "buckets": {
+          "10.0": 2,
+          "25.0": 2,
+          "50.0": 2,
+          "100.0": 2,
+          "250.0": 2,
+          "500.0": 2,
+          "1000.0": 2,
+          "2500.0": 2,
+          "5000.0": 2,
+          "10000.0": 2,
+          "30000.0": 2,
+          "+Inf": 2
+        }
       },
       "agent_harness_turn_seconds": {
         "count": 3,
-        "avg_ms": 1427.0,
-        "p95_ms": 1772.0,
-        "max_ms": 1772.0
+        "avg_ms": 1906.7,
+        "p95_ms": 2836.0,
+        "max_ms": 2836.0,
+        "sum_ms": 5720.0,
+        "buckets": {
+          "10.0": 0,
+          "25.0": 0,
+          "50.0": 0,
+          "100.0": 0,
+          "250.0": 0,
+          "500.0": 0,
+          "1000.0": 1,
+          "2500.0": 2,
+          "5000.0": 3,
+          "10000.0": 3,
+          "30000.0": 3,
+          "+Inf": 3
+        }
       }
     }
   },
@@ -110,17 +160,17 @@
     "records": [
       {
         "tool": "get_current_time",
-        "call_id": "call_7207b51439c0412dbbd39c",
+        "call_id": "call_01d53f929c77428d9bdfee",
         "session_id": "verify-real-1",
-        "user_id": "",
+        "user_id": "legacy-admin",
         "status": "ok",
         "cost_ms": 0
       },
       {
         "tool": "create_note",
-        "call_id": "call_32c5a19e11fd4231843b1e",
+        "call_id": "call_9dd54bc471054a1da5c752",
         "session_id": "verify-real-1",
-        "user_id": "",
+        "user_id": "legacy-admin",
         "status": "ok",
         "cost_ms": 0
       }

@@ -4,12 +4,14 @@
 七层（见 README 架构图）：模型交互 / 执行控制 / 上下文 / 状态 /
 工具治理 / 扩展接入 / 协作执行。接入方最小用法见 HarnessFacade.prompt()。
 """
+from agent_harness.auth import Principal
 from agent_harness.config import Settings
 from agent_harness.errors import HarnessError
 from agent_harness.runtime import AgentRuntime, HarnessFacade, TurnResult
+from agent_harness.storage import RedisSessionStore, SessionStoreProtocol
 from agent_harness.tools import Plugin, PluginContainer, ToolRegistry, ToolSpec
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AgentRuntime",
@@ -17,6 +19,9 @@ __all__ = [
     "HarnessFacade",
     "Plugin",
     "PluginContainer",
+    "Principal",
+    "RedisSessionStore",
+    "SessionStoreProtocol",
     "Settings",
     "ToolRegistry",
     "ToolSpec",

@@ -1,8 +1,8 @@
 # agent_harness/observability.py
-"""可观测性：结构化 JSON 日志（trace_id 贯穿）+ 指标注册表（Prometheus 文本导出）。
+"""可观测性：结构化 JSON 日志（trace_id 贯穿）+ 指标（含直方图桶）+ OTel 可选追踪。
 
-为什么自研轻量指标而非引 prometheus_client：底座定位为可嵌入库，零额外依赖、
-离线可测；需要直方图分位时可由导出层按 duration_ms 原始样本聚合（接入方可替换）。
+为什么自研轻量指标：底座定位为可嵌入库，离线可测；close-production-gaps
+为其增加 Prometheus 直方图桶累积，OTel 为可选依赖，未启用时 no-op 降级。
 """
 from __future__ import annotations
 
@@ -12,9 +12,15 @@ import logging
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 trace_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("trace_id", default="-")
+
+DEFAULT_HISTOGRAM_BUCKETS_MS: tuple[float, ...] = (
+    10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0,
+)
 
 
 class JsonFormatter(logging.Formatter):
@@ -51,13 +57,16 @@ def configure_logging(level: str = "INFO") -> None:
 
 
 class Metrics:
-    """线程安全计数器+耗时样本：Turn/模型/工具/Token/压缩/审批全覆盖。"""
+    """线程安全计数器+耗时样本+直方图：Turn/模型/工具/Token 全覆盖。"""
 
-    def __init__(self):
+    def __init__(self, histogram_buckets_ms: tuple[float, ...] = DEFAULT_HISTOGRAM_BUCKETS_MS):
         self._lock = threading.Lock()
         self._counters: dict[str, int] = {}
         self._durations_ms: dict[str, list[float]] = {}
         self._token_totals = {"prompt": 0, "completion": 0}
+        self._buckets = tuple(sorted(float(b) for b in histogram_buckets_ms))
+        self._bucket_counts: dict[str, list[int]] = {}
+        self._sums: dict[str, float] = {}
 
     def inc(self, name: str, value: int = 1) -> None:
         with self._lock:
@@ -67,9 +76,14 @@ class Metrics:
         with self._lock:
             samples = self._durations_ms.setdefault(name, [])
             samples.append(float(value_ms))
-            # 防止长进程样本无界增长：仅保留最近 1000 个样本用于分位估算
             if len(samples) > 1000:
                 del samples[: len(samples) - 1000]
+            counts = self._bucket_counts.setdefault(name, [0] * (len(self._buckets) + 1))
+            for idx, bound in enumerate(self._buckets):
+                if value_ms <= bound:
+                    counts[idx] += 1
+            counts[-1] += 1
+            self._sums[name] = self._sums.get(name, 0.0) + float(value_ms)
 
     def add_tokens(self, prompt: int, completion: int) -> None:
         with self._lock:
@@ -83,11 +97,16 @@ class Metrics:
                 if not values:
                     continue
                 ordered = sorted(values)
+                counts = self._bucket_counts.get(name, [])
+                buckets = {str(self._buckets[i]): counts[i] for i in range(len(self._buckets))} if counts else {}
+                buckets["+Inf"] = counts[-1] if counts else len(ordered)
                 durations[name] = {
                     "count": len(ordered),
                     "avg_ms": round(sum(ordered) / len(ordered), 1),
                     "p95_ms": round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))], 1),
                     "max_ms": round(ordered[-1], 1),
+                    "sum_ms": round(self._sums.get(name, 0.0), 1),
+                    "buckets": buckets,
                 }
             return {
                 "counters": dict(self._counters),
@@ -105,8 +124,49 @@ class Metrics:
         lines.append(f"agent_harness_prompt_tokens {snap['tokens']['prompt']}")
         lines.append(f"agent_harness_completion_tokens {snap['tokens']['completion']}")
         for name, stats in snap["durations"].items():
-            lines.append(f"# TYPE {name} summary")
+            lines.append(f"# TYPE {name} histogram")
+            for le, cum in stats.get("buckets", {}).items():
+                lines.append(f'{name}_bucket{{le="{le}"}} {cum}')
             lines.append(f"{name}_count {stats['count']}")
+            lines.append(f"{name}_sum {stats.get('sum_ms', 0)}")
             lines.append(f"{name}_avg_ms {stats['avg_ms']}")
             lines.append(f"{name}_p95_ms {stats['p95_ms']}")
         return "\n".join(lines) + "\n"
+
+
+# ---------------- OpenTelemetry（可选，缺依赖自动降级） ----------------
+
+def setup_tracing(endpoint: str = "", service_name: str = "agent-harness") -> bool:
+    """装配 OTLP HTTP 导出；sdk/导出器不可用时返回 False 并降级 no-op。"""
+    try:
+        from opentelemetry import trace
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter,
+        )
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    except ImportError:
+        logging.getLogger("agent_harness.observability").warning("otel sdk 未安装，追踪降级为 no-op")
+        return False
+    provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+    exporter = OTLPSpanExporter(endpoint=endpoint or None)
+    provider.add_span_processor(BatchSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    return True
+
+
+@contextmanager
+def start_span(name: str, attributes: dict[str, Any] | None = None) -> Iterator[Any]:
+    """Turn 级 span：OTel 可用时真实记录，否则 no-op（不影响主流程）。"""
+    try:
+        from opentelemetry import trace
+    except ImportError:
+        yield None
+        return
+    tracer = trace.get_tracer("agent_harness")
+    with tracer.start_as_current_span(name) as span:
+        if attributes:
+            for key, value in attributes.items():
+                span.set_attribute(key, value)
+        yield span

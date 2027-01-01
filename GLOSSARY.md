@@ -8,3 +8,7 @@
 - **SubAgent**：独立 Session/System/工具集的子执行者，以“特殊工具”形态被主 Agent 委派。
 - **MCP**：Model Context Protocol，外部工具发现与调用的标准化协议（在本底座只负责接入适配，治理仍走 Pipeline）。
 - **deepagents**：可选增强执行后端（LangGraph 系），通过适配层按需启用，非底座主干依赖。
+
+- **RedisSessionStore**：与 JSONL 同接口的 Redis 会话存储（seq 有序、分布式追加锁），启用多副本会话共享。
+- **Principal**：鉴权主体（user_id + roles + quota），由 API Key 哈希认证或 legacy 静态 Token（admin）得到。
+- **VectorIndex / RAG**：哈希嵌入向量索引与 index_document/search_documents 工具插件，可选启用。

@@ -1,0 +1,46 @@
+{
+  "checks": {
+    "write_ok": true,
+    "cross_process_read": true,
+    "events_complete": true,
+    "pairing_ok": true,
+    "memory_content_recovered": true
+  },
+  "docker_run": "231648fc84d795c83ab062f623376605a7514e48b3c12c78a258ca1520e655da",
+  "write": "WRITE_OK",
+  "read_raw": "{\"events\": [\"turn_started\", \"user_message\", \"assistant_message\", \"tool_result\", \"assistant_message\", \"turn_completed\"], \"sessions\": [\"redis-real-1\"], \"messages\": [{\"role\": \"user\", \"content\": \"我叫小明，请记住，并调用工具确认时间\"}, {\"role\": \"assistant\", \"content\": \"\"}, {\"role\": \"tool\", \"content\": \"2027-01-01T12:56:10.129391+00:00\"}, {\"role\": \"assistant\", \"content\": \"已记住：小明\"}], \"unpaired\": [], \"incomplete\": false}",
+  "read": {
+    "events": [
+      "turn_started",
+      "user_message",
+      "assistant_message",
+      "tool_result",
+      "assistant_message",
+      "turn_completed"
+    ],
+    "sessions": [
+      "redis-real-1"
+    ],
+    "messages": [
+      {
+        "role": "user",
+        "content": "我叫小明，请记住，并调用工具确认时间"
+      },
+      {
+        "role": "assistant",
+        "content": ""
+      },
+      {
+        "role": "tool",
+        "content": "2027-01-01T12:56:10.129391+00:00"
+      },
+      {
+        "role": "assistant",
+        "content": "已记住：小明"
+      }
+    ],
+    "unpaired": [],
+    "incomplete": false
+  },
+  "all_passed": true
+}

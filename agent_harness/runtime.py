@@ -33,7 +33,7 @@ from agent_harness.messages import (
     validate_pairing,
 )
 from agent_harness.model import ModelClient
-from agent_harness.observability import Metrics, trace_id_ctx
+from agent_harness.observability import Metrics, start_span, trace_id_ctx
 from agent_harness.session import (
     EVENT_ASSISTANT_MESSAGE,
     EVENT_COMPACTION,
@@ -46,6 +46,7 @@ from agent_harness.session import (
     SessionStore,
     events_to_messages,
 )
+from agent_harness.storage import SessionStoreProtocol
 from agent_harness.tools import ToolContext, ToolRegistry
 
 logger = logging.getLogger("agent_harness.runtime")
@@ -80,7 +81,7 @@ class AgentRuntime:
     settings: Settings
     model: ModelClient
     registry: ToolRegistry
-    store: SessionStore
+    store: SessionStoreProtocol
     compactor: Compactor | None = None
     metrics: Metrics = field(default_factory=Metrics)
     _cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
@@ -118,7 +119,19 @@ class AgentRuntime:
         user_id: str = "",
         on_event: EventSink | None = None,
     ) -> TurnResult:
-        """执行一个完整 Turn：恢复上下文 →（压缩）→ Loop → 落事件日志。"""
+        """执行一个完整 Turn：恢复上下文 →（压缩）→ Loop → 落事件日志（含 OTel span）。"""
+        with start_span("agent_harness.turn", {"session_id": session_id, "user_id": user_id}):
+            return await self._run_turn_inner(session_id, user_text, system_prompt, user_id, on_event)
+
+    async def _run_turn_inner(
+        self,
+        session_id: str,
+        user_text: str,
+        system_prompt: str = "You are a helpful assistant.",
+        user_id: str = "",
+        on_event: EventSink | None = None,
+    ) -> TurnResult:
+        """run_turn 实现体：span 包裹由 run_turn 负责。"""
         from agent_harness.session import new_id
 
         run_id = new_id("run_")
@@ -289,7 +302,7 @@ def _stringify(value: Any) -> str:
 class HarnessFacade:
     """门面：接入方一行构造完整运行时（模型未配置密钥时报错而非静默降级）。"""
 
-    def __init__(self, settings: Settings, registry: ToolRegistry, store: SessionStore | None = None, model: ModelClient | None = None):
+    def __init__(self, settings: Settings, registry: ToolRegistry, store: SessionStoreProtocol | None = None, model: ModelClient | None = None):
         self.settings = settings
         self.registry = registry
         self.store = store or SessionStore(settings.data_dir)

@@ -1,0 +1,49 @@
+{
+  "generated_at": "2027-01-01T13:03:51Z",
+  "note": "FakeModel 本地基线（无 LLM 网络延时）；真实模型 QPS 受上游限流另测",
+  "levels": [
+    {
+      "concurrency": 5,
+      "requests": 60,
+      "elapsed_sec": 0.265,
+      "qps": 226.55,
+      "ok": 60,
+      "errors": 0,
+      "error_rate": 0.0,
+      "p50_ms": 19.06,
+      "p95_ms": 30.9,
+      "p99_ms": 60.58,
+      "max_ms": 60.58,
+      "avg_ms": 18.99
+    },
+    {
+      "concurrency": 20,
+      "requests": 200,
+      "elapsed_sec": 0.676,
+      "qps": 296.03,
+      "ok": 200,
+      "errors": 0,
+      "error_rate": 0.0,
+      "p50_ms": 59.19,
+      "p95_ms": 86.92,
+      "p99_ms": 88.95,
+      "max_ms": 89.35,
+      "avg_ms": 63.99
+    },
+    {
+      "concurrency": 50,
+      "requests": 500,
+      "elapsed_sec": 2.273,
+      "qps": 219.99,
+      "ok": 500,
+      "errors": 0,
+      "error_rate": 0.0,
+      "p50_ms": 246.42,
+      "p95_ms": 278.41,
+      "p99_ms": 281.84,
+      "max_ms": 284.41,
+      "avg_ms": 218.69
+    }
+  ],
+  "all_passed": true
+}

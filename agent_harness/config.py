@@ -47,6 +47,20 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path(".agent-harness-data"))
     host: str = "0.0.0.0"
     port: int = 8090
+    # ---- close-production-gaps（全部可选，默认关闭保兼容）----
+    redis_url: str = ""  # AGENT_REDIS_URL 非空启用 RedisSessionStore
+    redis_prefix: str = "agent-harness"
+    api_keys_json: str = ""  # AGENT_API_KEYS_JSON（明文 key 列表，加载后哈希）
+    api_keys_file: str = ""  # AGENT_API_KEYS_FILE（JSON 文件路径）
+    notes_path: str = ""  # AGENT_NOTES_PATH 非空启用 FileNoteStore
+    rag_enabled: bool = False  # AGENT_RAG_ENABLED=true 注册 RAG 工具
+    rag_data_path: str = ""  # AGENT_RAG_DATA_PATH 非空启用 FileVectorIndex
+    otel_enabled: bool = False  # AGENT_OTEL_ENABLED=true 启用 OTel
+    otel_endpoint: str = ""  # OTEL_EXPORTER_OTLP_ENDPOINT 或 AGENT_OTEL_ENDPOINT
+    tls_cert_file: str = ""  # AGENT_TLS_CERT_FILE
+    tls_key_file: str = ""  # AGENT_TLS_KEY_FILE
+    approval_webhook_url: str = ""  # AGENT_APPROVAL_WEBHOOK_URL
+    approval_webhook_secret: str = ""  # AGENT_APPROVAL_WEBHOOK_SECRET（HMAC）
 
     @property
     def llm_enabled(self) -> bool:
@@ -80,4 +94,21 @@ class Settings:
             data_dir=Path(os.getenv("AGENT_HARNESS_DATA_DIR", ".agent-harness-data")),
             host=os.getenv("AGENT_HARNESS_HOST", "0.0.0.0"),
             port=int(os.getenv("AGENT_HARNESS_PORT", "8090")),
+            redis_url=os.getenv("AGENT_REDIS_URL", ""),
+            redis_prefix=os.getenv("AGENT_REDIS_PREFIX", "agent-harness"),
+            api_keys_json=os.getenv("AGENT_API_KEYS_JSON", ""),
+            api_keys_file=os.getenv("AGENT_API_KEYS_FILE", ""),
+            notes_path=os.getenv("AGENT_NOTES_PATH", ""),
+            rag_enabled=os.getenv("AGENT_RAG_ENABLED", "").lower() in ("1", "true", "yes"),
+            rag_data_path=os.getenv("AGENT_RAG_DATA_PATH", ""),
+            otel_enabled=os.getenv("AGENT_OTEL_ENABLED", "").lower() in ("1", "true", "yes"),
+            otel_endpoint=os.getenv("AGENT_OTEL_ENDPOINT", os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")),
+            tls_cert_file=os.getenv("AGENT_TLS_CERT_FILE", ""),
+            tls_key_file=os.getenv("AGENT_TLS_KEY_FILE", ""),
+            approval_webhook_url=os.getenv("AGENT_APPROVAL_WEBHOOK_URL", ""),
+            approval_webhook_secret=os.getenv("AGENT_APPROVAL_WEBHOOK_SECRET", ""),
         )
+
+    @property
+    def tls_enabled(self) -> bool:
+        return bool(self.tls_cert_file and self.tls_key_file)

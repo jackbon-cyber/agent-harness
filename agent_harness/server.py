@@ -1,17 +1,18 @@
 # agent_harness/server.py
 """服务化入口（文章 §八 Protocol）：FastAPI 适配统一协议 + SSE 事件流。
 
-生产基线（harden-production）：
-- 鉴权常量时间比较（secrets.compare_digest）；支持 Header 与 SSE 的 ?token= 通道；
-- IP 限流 + 请求体上限；结构化日志与 /metrics、/v1/metrics、/v1/audit 可观测端点；
-- 审批门禁 ApprovalManagerGate：决策先落盘审计事件再放行，超时 fail-closed。
+生产基线（harden-production + close-production-gaps）：
+- 鉴权：legacy 静态 Bearer 与多 API Key/角色/配额/会话归属并存（auth.py）；
+- 存储：JSONL 默认，AGENT_REDIS_URL 非空启用 RedisSessionStore（同接口）；
+- IP 限流 + 用户配额 + 请求体上限；结构化日志与 /metrics（直方图）；
+- 审批门禁：决策先落盘再放行，超时 fail-closed，事件可 Webhook 外发（HMAC）；
+- 原生 TLS：AGENT_TLS_CERT_FILE/KEY_FILE 齐备时 uvicorn 以 HTTPS 启动。
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import secrets
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -26,13 +27,22 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from agent_harness.approvals import ApprovalManagerGate
-from agent_harness.builtin_tools import builtin_plugin
+from agent_harness.approvals import ApprovalManagerGate, WebhookNotifier
+from agent_harness.auth import (
+    ROLE_ADMIN,
+    ROLE_APPROVER,
+    ROLE_AUDITOR,
+    Principal,
+    SessionOwners,
+    UserQuotaLimiter,
+    build_auth_provider,
+)
+from agent_harness.builtin_tools import FileNoteStore, builtin_plugin
 from agent_harness.config import Settings
 from agent_harness.deepagents_adapter import available_backends
 from agent_harness.errors import HarnessError
 from agent_harness.model import FakeModel, OpenAICompatibleModel
-from agent_harness.observability import configure_logging
+from agent_harness.observability import configure_logging, setup_tracing
 from agent_harness.protocol import (
     ApprovalDecision,
     CancelParams,
@@ -40,6 +50,7 @@ from agent_harness.protocol import (
     PromptParams,
     PromptResult,
 )
+from agent_harness.retrieval import FileVectorIndex, InMemoryVectorIndex, rag_plugin
 from agent_harness.runtime import HarnessFacade
 from agent_harness.session import (
     EVENT_APPROVAL_DECIDED,
@@ -48,12 +59,14 @@ from agent_harness.session import (
     SessionStore,
     new_id,
 )
+from agent_harness.storage import RedisSessionStore
 from agent_harness.tools import PluginContainer, ToolRegistry
 
 logger = logging.getLogger("agent_harness.server")
 
 FRONTEND_PATH = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
 MAX_BODY_BYTES = 1_000_000
+ANON_ADMIN = Principal(user_id="anonymous", roles=(ROLE_ADMIN,), auth_mode="none")
 
 
 def build_registry(settings: Settings, approval_gate: Any = None) -> ToolRegistry:
@@ -62,17 +75,31 @@ def build_registry(settings: Settings, approval_gate: Any = None) -> ToolRegistr
         approval_gate=approval_gate,
     )
     container = PluginContainer(registry)
-    container.add(builtin_plugin())
+    note_store = FileNoteStore(settings.notes_path) if settings.notes_path else None
+    container.add(builtin_plugin(note_store=note_store))
+    if settings.rag_enabled:
+        index = FileVectorIndex(Path(settings.rag_data_path)) if settings.rag_data_path else InMemoryVectorIndex()
+        container.add(rag_plugin(index))
     container.load_all()
     return registry
 
 
-def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI:
+def _presented_token(authorization: str | None, token_query: str | None = None) -> str:
+    if authorization and authorization.startswith("Bearer "):
+        return authorization[len("Bearer "):]
+    return token_query or ""
+
+
+def build_app(settings: Settings | None = None, *, model: Any = None, store: Any = None) -> FastAPI:
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level)
+    if settings.otel_enabled:
+        setup_tracing(settings.otel_endpoint)
     approval_gate = ApprovalManagerGate(timeout_seconds=settings.approval_timeout_seconds)
     registry = build_registry(settings, approval_gate=approval_gate)
-    store = SessionStore(settings.data_dir)
+    if store is None:
+        store = RedisSessionStore.from_url(settings.redis_url, prefix=settings.redis_prefix) if settings.redis_url else SessionStore(settings.data_dir)
+    store_backend = "redis" if settings.redis_url else "jsonl"
 
     if model is not None:
         facade_model = model
@@ -86,8 +113,12 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
     facade = HarnessFacade(settings, registry, store=store, model=facade_model)
     metrics = facade.runtime.metrics
 
+    auth_provider = build_auth_provider(settings.api_token, settings.api_keys_json, settings.api_keys_file)
+    quota_limiter = UserQuotaLimiter(settings.rate_limit_per_minute)
+    owners = SessionOwners()
     subscribers: dict[str, list[asyncio.Queue]] = {}
     rate_hits: dict[str, deque[float]] = defaultdict(deque)
+    webhook = WebhookNotifier(settings.approval_webhook_url, settings.approval_webhook_secret) if settings.approval_webhook_url else None
 
     async def _sink(payload: dict[str, Any]) -> None:
         sid = str(payload.get("session_id") or "")
@@ -95,7 +126,6 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
             await q.put(payload)
 
     async def _approval_notifier(payload: dict[str, Any]) -> None:
-        # 先落盘审计事件再通知订阅者/放行（decide_with_notify 的顺序契约）
         sid = str(payload.get("session_id") or "")
         etype = payload.get("type") or ""
         if sid and etype in (EVENT_APPROVAL_REQUESTED, EVENT_APPROVAL_DECIDED):
@@ -106,24 +136,30 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
             }))
         metrics.inc(f"agent_harness_{etype}_total" if etype else "agent_harness_approval_events_total")
         await _sink(payload)
+        if webhook is not None:
+            asyncio.create_task(webhook.notify(payload))
 
     approval_gate.set_notifier(_approval_notifier)
 
-    def _token_ok(candidate: str | None) -> bool:
-        if not settings.api_token:
-            return True
-        if not candidate:
-            return False
-        return secrets.compare_digest(candidate, settings.api_token)
-
-    def require_auth(authorization: str | None, token_query: str | None = None) -> None:
-        if not settings.api_token:
-            return
-        presented = token_query or ""
-        if authorization and authorization.startswith("Bearer "):
-            presented = authorization[len("Bearer "):]
-        if not _token_ok(presented):
+    def authenticate(authorization: str | None, token_query: str | None = None) -> Principal:
+        if auth_provider is None:
+            return ANON_ADMIN
+        principal = auth_provider.authenticate(_presented_token(authorization, token_query))
+        if principal is None:
             raise HTTPException(status_code=401, detail="需要有效的 Bearer 令牌")
+        return principal
+
+    def require_auth(authorization: str | None, token_query: str | None = None) -> Principal:
+        return authenticate(authorization, token_query)
+
+    def require_role(principal: Principal, *roles: str) -> None:
+        if not principal.has_role(*roles):
+            raise HTTPException(status_code=403, detail=f"需要角色: {'/'.join(roles)}")
+
+    def enforce_quota(principal: Principal) -> None:
+        if principal.quota_per_minute > 0 and not quota_limiter.try_acquire(principal):
+            metrics.inc("agent_harness_http_quota_limited_total")
+            raise HTTPException(status_code=429, detail="用户配额超限，请稍后再试")
 
     def rate_limited(ip: str) -> bool:
         now = time.time()
@@ -137,18 +173,22 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        logger.info("agent-harness 启动 model=%s llm_enabled=%s tools=%s",
-                    settings.llm_model, settings.llm_enabled, registry.names())
+        logger.info("agent-harness 启动 model=%s llm_enabled=%s tools=%s store=%s auth=%s",
+                    settings.llm_model, settings.llm_enabled, registry.names(), store_backend,
+                    auth_provider.mode if auth_provider else "none")
         yield
 
-    app = FastAPI(title="Agent Harness", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Agent Harness", version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.facade = facade
     app.state.registry = registry
     app.state.store = store
+    app.state.store_backend = store_backend
     app.state.subscribers = subscribers
     app.state.approval_gate = approval_gate
     app.state.metrics = metrics
+    app.state.auth_provider = auth_provider
+    app.state.session_owners = owners
 
     @app.middleware("http")
     async def guardrail(request: Request, call_next):
@@ -170,34 +210,54 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
             "model": settings.llm_model if settings.llm_enabled else "fake-local",
             "tools": registry.names(),
             "backends": available_backends(),
-            "auth_required": bool(settings.api_token),
+            "auth_required": auth_provider is not None,
+            "auth_mode": auth_provider.mode if auth_provider else "none",
+            "store_backend": store_backend,
+            "rag_enabled": settings.rag_enabled,
+            "otel_enabled": settings.otel_enabled,
+            "tls_enabled": settings.tls_enabled,
             "pending_approvals": len(approval_gate.pending()),
         }
 
+    @app.get("/v1/me")
+    async def me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        principal = authenticate(authorization)
+        enforce_quota(principal)
+        return {"user_id": principal.user_id, "roles": list(principal.roles),
+                "quota_per_minute": principal.quota_per_minute, "auth_mode": principal.auth_mode}
+
     @app.get("/metrics")
     async def prometheus_metrics(authorization: str | None = Header(default=None)) -> PlainTextResponse:
-        require_auth(authorization)
+        principal = authenticate(authorization)
+        require_role(principal, ROLE_AUDITOR)
         return PlainTextResponse(metrics.prometheus_text(), media_type="text/plain")
 
     @app.get("/v1/metrics")
     async def json_metrics(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        require_auth(authorization)
+        principal = authenticate(authorization)
+        require_role(principal, ROLE_AUDITOR)
+        enforce_quota(principal)
         return metrics.snapshot()
 
     @app.get("/v1/audit")
     async def audit(authorization: str | None = Header(default=None), limit: int = 100) -> dict[str, Any]:
-        require_auth(authorization)
+        principal = authenticate(authorization)
+        require_role(principal, ROLE_AUDITOR)
+        enforce_quota(principal)
         records = registry.audit.records[-max(1, min(limit, 1000)):]
         return {"records": records, "total_returned": len(records)}
 
     @app.get("/v1/approvals")
     async def list_approvals(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        require_auth(authorization)
+        principal = authenticate(authorization)
+        enforce_quota(principal)
         return {"pending": approval_gate.pending()}
 
     @app.post("/v1/approvals/{call_id}/decide")
     async def decide_approval(call_id: str, body: ApprovalDecision, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        require_auth(authorization)
+        principal = authenticate(authorization)
+        require_role(principal, ROLE_APPROVER)
+        enforce_quota(principal)
         ok = await approval_gate.decide_with_notify(call_id, body.approved, body.reason)
         if not ok:
             raise HTTPException(status_code=404, detail=f"无待审批项: {call_id}")
@@ -205,20 +265,24 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
 
     @app.post("/v1/rpc")
     async def rpc(req: JsonRpcRequest, authorization: str | None = Header(default=None)) -> JSONResponse:
-        require_auth(authorization)
+        principal = authenticate(authorization)
+        enforce_quota(principal)
         rid = req.id or new_id("req_")
         try:
             if req.method == "prompt":
                 params = PromptParams(**req.params)
+                if not owners.can_access(params.session_id, principal):
+                    return JSONResponse({"id": rid, "error": {"code": -32000, "message": "无权访问该会话"}}, status_code=403)
                 if len(params.message) > settings.max_message_chars:
                     return JSONResponse({"id": rid, "error": {"code": -32600,
                         "message": f"消息过长: {len(params.message)} > {settings.max_message_chars}"}}, status_code=400)
+                owners.register(params.session_id, principal)
                 q: asyncio.Queue = asyncio.Queue()
                 subscribers.setdefault(params.session_id, []).append(q)
                 try:
                     result = await facade.runtime.run_turn(
                         params.session_id, params.message,
-                        system_prompt=params.system_prompt, user_id=params.user_id,
+                        system_prompt=params.system_prompt, user_id=principal.user_id or params.user_id,
                         on_event=_sink,
                     )
                 finally:
@@ -234,11 +298,15 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
                 ).model_dump()})
             if req.method == "cancel":
                 params = CancelParams(**req.params)
+                if not owners.can_access(params.session_id, principal):
+                    return JSONResponse({"id": rid, "error": {"code": -32000, "message": "无权访问该会话"}}, status_code=403)
                 ok = facade.runtime.cancel(params.session_id)
                 return JSONResponse({"id": rid, "result": {"cancelled": ok}})
             if req.method == "health":
                 return JSONResponse({"id": rid, "result": await health()})
             return JSONResponse({"id": rid, "error": {"code": -32601, "message": f"未知方法: {req.method}"}}, status_code=400)
+        except HTTPException:
+            raise
         except HarnessError as exc:
             return JSONResponse({"id": rid, "error": {"code": -32000, "message": str(exc)}}, status_code=400)
         except Exception:
@@ -247,7 +315,10 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
 
     @app.get("/v1/sessions/{session_id}/events")
     async def session_events(session_id: str, request: Request, authorization: str | None = Header(default=None)) -> StreamingResponse:
-        require_auth(authorization, request.query_params.get("token"))
+        principal = authenticate(authorization, request.query_params.get("token"))
+        if not owners.can_access(session_id, principal):
+            raise HTTPException(status_code=403, detail="无权访问该会话")
+        enforce_quota(principal)
 
         async def gen():
             q: asyncio.Queue = asyncio.Queue()
@@ -269,8 +340,9 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
 
     @app.get("/v1/sessions")
     async def list_sessions(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-        require_auth(authorization)
-        return {"sessions": await store.list_sessions()}
+        principal = authenticate(authorization)
+        enforce_quota(principal)
+        return {"sessions": owners.visible_sessions(await store.list_sessions(), principal)}
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -285,7 +357,11 @@ def main() -> None:
     import uvicorn
 
     settings = Settings.from_env()
-    uvicorn.run(build_app(settings), host=settings.host, port=settings.port)
+    kwargs: dict[str, Any] = {}
+    if settings.tls_enabled:
+        kwargs["ssl_certfile"] = settings.tls_cert_file
+        kwargs["ssl_keyfile"] = settings.tls_key_file
+    uvicorn.run(build_app(settings), host=settings.host, port=settings.port, **kwargs)
 
 
 if __name__ == "__main__":

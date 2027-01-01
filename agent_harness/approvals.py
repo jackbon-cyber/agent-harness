@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -120,3 +123,40 @@ class ApprovalManagerGate:
             "user_id": item["user_id"],
         })
         return self.decide(call_id, approved, reason)
+
+def sign_webhook_payload(body: bytes, secret: str) -> str:
+    """HMAC-SHA256 签名头值（E5）：接收方以共享密钥验签防伪造。"""
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+class WebhookNotifier:
+    """审批事件外发（企业微信/钉钉等机器人）：POST + HMAC 签名 + 指数退避重试。
+
+    失败仅记日志、绝不阻塞审批——外发不可用时审批仍 fail-closed。
+    """
+
+    def __init__(self, url: str, secret: str = "", max_retries: int = 2, timeout_seconds: float = 5.0):
+        self._url = url
+        self._secret = secret
+        self._max_retries = max(0, max_retries)
+        self._timeout = timeout_seconds
+
+    async def notify(self, payload: dict[str, Any]) -> bool:
+        import httpx
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self._secret:
+            headers["X-Harness-Signature"] = sign_webhook_payload(body, self._secret)
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    resp = await client.post(self._url, content=body, headers=headers)
+                if resp.status_code < 400:
+                    return True
+                logger.warning("webhook non-2xx status=%s attempt=%s", resp.status_code, attempt)
+            except Exception:
+                logger.exception("webhook notify failed attempt=%s url=%s", attempt, self._url)
+            if attempt < self._max_retries:
+                await asyncio.sleep(min(2.0 ** attempt, 4.0) * 0.2)
+        return False

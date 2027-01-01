@@ -1,0 +1,31 @@
+{
+  "checks": {
+    "tls_handshake_200": true,
+    "tls_enabled_disclosed": true,
+    "auth_over_tls_401": true,
+    "me_over_tls": true
+  },
+  "health": {
+    "status": "ok",
+    "llm_enabled": false,
+    "model": "fake-local",
+    "tools": [
+      "create_note",
+      "delete_note",
+      "get_current_time",
+      "sleep_seconds"
+    ],
+    "backends": {
+      "builtin_loop": true,
+      "deepagents": true
+    },
+    "auth_required": true,
+    "auth_mode": "static_token",
+    "store_backend": "jsonl",
+    "rag_enabled": false,
+    "otel_enabled": false,
+    "tls_enabled": true,
+    "pending_approvals": 0
+  },
+  "all_passed": true
+}

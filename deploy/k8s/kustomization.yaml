@@ -11,4 +11,4 @@ resources:
   # secret.yaml 须由 secret.example.yaml 复制填好真实密钥后生成（已由 .gitignore 排除提交）
 images:
   - name: agent-harness
-    newTag: "0.1.0"
+    newTag: "0.2.0"
