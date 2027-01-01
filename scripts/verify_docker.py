@@ -13,14 +13,15 @@ def run(cmd,timeout=600):
     return r.returncode,(r.stdout or "")+(r.stderr or "")
 def main():
     ev={"checks":{}}
-    code,out=run(["docker","build","-t","agent-harness:0.3.0","."])
+    pip_index=os.environ.get("PIP_INDEX_URL","https://pypi.org/simple")
+    code,out=run(["docker","build","-t","agent-harness:0.4.0","--build-arg",f"PIP_INDEX_URL={pip_index}","."],timeout=900)
     ev["build_exit"]=code; ev["build_tail"]=out.strip().splitlines()[-5:]
     ev["checks"]["build_ok"]=code==0
     assert code==0,out[-2000:]
-    code,img=run(["docker","inspect","--format","{{.Id}}","agent-harness:0.3.0"])
+    code,img=run(["docker","inspect","--format","{{.Id}}","agent-harness:0.4.0"])
     ev["image_id"]=img.strip(); ev["checks"]["image_present"]=bool(ev["image_id"])
     subprocess.run(["docker","rm","-f","ah-smoke"],capture_output=True,check=False)
-    code,out=run(["docker","run","-d","--rm","--name","ah-smoke","-e","AGENT_HARNESS_API_TOKEN=docker-token","-p","18092:8090","agent-harness:0.3.0"])
+    code,out=run(["docker","run","-d","--rm","--name","ah-smoke","-e","AGENT_HARNESS_API_TOKEN=docker-token","-p","18092:8090","agent-harness:0.4.0"])
     try:
         health=None
         for _ in range(60):

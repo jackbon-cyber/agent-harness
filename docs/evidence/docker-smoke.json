@@ -1,29 +1,43 @@
 {
-  "checks": {
-    "build_ok": true,
-    "image_present": true,
-    "health_ok": true,
-    "frontend_ok": true,
-    "metrics_ok": true,
-    "extras_in_image": true
-  },
-  "image": "agent-harness:0.3.0",
-  "build_exit": 0,
-  "image_id": "see docker images agent-harness:0.3.0",
-  "health": {
-    "status": "ok",
-    "store_backend": "jsonl",
-    "auth_mode": "static_token",
-    "tools": [
-      "create_note",
-      "delete_note",
-      "get_current_time",
-      "sleep_seconds"
-    ]
-  },
-  "auth_mode": "static_token",
-  "extras_out": "extras-ok 0.3.0",
-  "verified_at": "2027-01-01T14:31:26.478384+00:00",
-  "note": "Rebuilt 0.3.0 after FRONTEND_PATH fix (pip-install path). health 200, frontend 3726 bytes console ok, metrics 200, extras-ok 0.3.0",
-  "frontend_len": 3726
+    "checks":  {
+                   "build_ok":  true,
+                   "image_present":  true,
+                   "health_ok":  true,
+                   "frontend_ok":  true,
+                   "metrics_ok":  true,
+                   "extras_in_image":  true
+               },
+    "image":  "agent-harness:0.4.0",
+    "build_exit":  0,
+    "image_id":  "sha256:6c8c3027121b7fd24d3899b204f27e2f4c91c0f094990cd2ec7b4ba01827fa26",
+    "health":  {
+                   "status":  "ok",
+                   "llm_enabled":  false,
+                   "model":  "fake-local",
+                   "tools":  [
+                                 "create_note",
+                                 "delete_note",
+                                 "get_current_time",
+                                 "sleep_seconds"
+                             ],
+                   "backends":  {
+                                    "builtin_loop":  true,
+                                    "deepagents":  false
+                                },
+                   "auth_required":  true,
+                   "auth_mode":  "static_token",
+                   "store_backend":  "jsonl",
+                   "audit_backend":  "memory",
+                   "sse_backend":  "memory",
+                   "cancel_backend":  "memory",
+                   "rag_enabled":  false,
+                   "otel_enabled":  false,
+                   "tls_enabled":  false,
+                   "pending_approvals":  0
+               },
+    "auth_mode":  "static_token",
+    "extras_out":  "extras-ok 0.4.0",
+    "verified_at":  "2027-01-01T17:00:54.8020841Z",
+    "frontend_len":  3726,
+    "note":  "Docker 0.4.0 built with PIP_INDEX_URL=aliyun mirror (official PyPI unreachable-slow 27s vs 0.09s first-byte measured); health/frontend/metrics/extras verified manually after verify_docker.py daemon hang; audit/sse/cancel backends=memory in single-container mode (redis when AGENT_REDIS_URL set)"
 }

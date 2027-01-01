@@ -84,7 +84,9 @@ class AgentRuntime:
     store: SessionStoreProtocol
     compactor: Compactor | None = None
     metrics: Metrics = field(default_factory=Metrics)
+    cancel_signal: Any = None  # RedisCancelSignal（分布式）/ None（单机本地）
     _cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
+    _run_ids: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.compactor is None:
@@ -104,12 +106,42 @@ class AgentRuntime:
         return response.text.strip() or "（摘要为空，保留最近对话）"
 
     def cancel(self, session_id: str) -> bool:
-        """取消会话当前 Turn（不删 Session 历史）。"""
+        """取消会话当前 Turn（不删 Session 历史）。同步版只命中本副本运行中的 Turn。
+
+        分布式部署请用 cancel_async（经 Redis 信号中止任一副本的 Turn）。
+        """
         event = self._cancel_events.get(session_id)
         if event is None:
             return False
         event.set()
         return True
+
+    async def cancel_async(self, session_id: str) -> bool:
+        """分布式取消：先经 Redis 信号广播（键+频道），再命中本地事件。返回是否命中运行中 Turn。
+
+        无 cancel_signal 时与 cancel() 同义。信号带时间戳，运行副本 watcher 以本轮
+        开始时间为界认领，_cancel 后新 Turn 不会被陈旧信号误杀。
+        """
+        hit = False
+        local_run = self._run_ids.get(session_id)
+        signal_run = ""
+        if self.cancel_signal is not None:
+            try:
+                signal_run = await self.cancel_signal.running_run_id(session_id) or ""
+            except Exception:
+                logger.exception("cancel lookup failed session=%s", session_id)
+                signal_run = ""
+            if signal_run or local_run:
+                hit = True
+                try:
+                    await self.cancel_signal.request_cancel(session_id, signal_run or local_run or "")
+                except Exception:
+                    logger.exception("cancel signal request failed session=%s", session_id)
+        event = self._cancel_events.get(session_id)
+        if event is not None:
+            event.set()
+            hit = True
+        return hit
 
     async def run_turn(
         self,
@@ -138,9 +170,20 @@ class AgentRuntime:
         token = trace_id_ctx.set(run_id)
         cancel_event = asyncio.Event()
         self._cancel_events[session_id] = cancel_event
+        self._run_ids[session_id] = run_id
         started = time.time()
         self.metrics.inc("agent_harness_turns_total")
+        watcher: asyncio.Task[Any] | None = None
         try:
+            if self.cancel_signal is not None:
+                try:
+                    await self.cancel_signal.register_running(session_id, run_id)
+                except Exception:
+                    logger.exception("cancel register_running failed session=%s", session_id)
+                watcher = asyncio.create_task(
+                    self._watch_external_cancel(session_id, run_id, cancel_event, started),
+                    name=f"cancel-watcher-{session_id}",
+                )
             await self.store.append(session_id, Event(type=EVENT_TURN_STARTED, data={"run_id": run_id}))
             await self.store.append(session_id, Event(type=EVENT_USER_MESSAGE, data={"content": user_text}))
             await self._emit(on_event, {"type": "turn_started", "run_id": run_id, "session_id": session_id})
@@ -183,8 +226,36 @@ class AgentRuntime:
             logger.info("turn done rounds=%s incomplete_history=%s", result.rounds, incomplete, extra=extra)
             return result
         finally:
+            if watcher is not None:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("cancel watcher failed session=%s", session_id)
+            if self.cancel_signal is not None:
+                try:
+                    await self.cancel_signal.clear(session_id, run_id, started)
+                    await self.cancel_signal.unregister_running(session_id, run_id)
+                except Exception:
+                    logger.exception("cancel signal cleanup failed session=%s", session_id)
+            if self._run_ids.get(session_id) == run_id:
+                self._run_ids.pop(session_id, None)
             self._cancel_events.pop(session_id, None)
             trace_id_ctx.reset(token)
+
+    async def _watch_external_cancel(
+        self, session_id: str, run_id: str, cancel_event: asyncio.Event, started: float
+    ) -> None:
+        """感知任一副本发出的取消信号：命中即置位本地事件（信号带 started 下界防陈旧误杀）。"""
+        assert self.cancel_signal is not None
+        try:
+            await self.cancel_signal.watch(session_id, run_id, cancel_event.set, not_before=started)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("cancel watcher error session=%s", session_id)
 
     async def _load_history(self, session_id: str) -> tuple[list[Message], bool]:
         events = await self.store.read_events(session_id)
@@ -220,8 +291,12 @@ class AgentRuntime:
             try:
                 response = await self.model.complete(messages, tools=self.registry.schemas(), cancel_event=cancel_event)
             except ModelError as exc:
+                if cancel_event.is_set():
+                    return TurnResult(run_id, session_id, "", rounds, tool_calls_made, False, cancelled=True, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
                 self.metrics.inc("agent_harness_model_errors_total")
                 return TurnResult(run_id, session_id, f"模型调用失败：{exc}", rounds, tool_calls_made, False, error=str(exc), prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+            if cancel_event.is_set():
+                return TurnResult(run_id, session_id, "", rounds, tool_calls_made, False, cancelled=True, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
             self.metrics.observe_ms("agent_harness_model_seconds", (time.time() - model_started) * 1000)
             _usage = response.usage or {}
             _p, _c = int(_usage.get("prompt_tokens") or 0), int(_usage.get("completion_tokens") or 0)

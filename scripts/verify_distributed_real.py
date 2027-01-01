@@ -1,15 +1,19 @@
-"""真实 Redis 多副本验证（v0.3.0）：Docker redis:7 + 双 uvicorn 进程共享同一 Redis。
+"""真实 Redis 多副本验证（v0.3.0 基线 + v0.4.0 进程外三件套）：Docker redis:7 + 双 uvicorn 进程共享同一 Redis。
 
-验证此前进程内未完成的四项跨副本共享：
+验证跨副本共享：
 1. 用户配额：carol 在进程A用1次、进程B用1次、再在A第3次 -> 429；
 2. IP 全局限流计数共享（进程A/B 轮替消耗同一窗口）；
 3. 会话归属：alice 在 A 创建会话，bob 在 B 访问同会话 -> 403；
-4. 审批门禁原语：gate A 发起 approve，gate B 的 pending_async 可见且 decide 唤醒 A。
+4. 审批门禁原语：gate A 发起 approve，gate B 的 pending_async 可见且 decide 唤醒 A；
+5. v0.4.0 审计外置：A 侧 ToolRegistry 执行工具写入 RedisAuditStore，B 侧 read_recent 可见（原语）；
+6. v0.4.0 SSE 外置：B 进程 SSE 订阅收到 A 进程 prompt 的 turn_started 帧（真实 HTTP 流）；
+7. v0.4.0 取消外置：B 的 cancel_async 中止 A 副本的慢速 Turn，陈旧信号不误杀下一轮（真实 Redis 双 runtime）。
 证据落盘 docs/evidence/distributed-real.json（无密钥）。
 """
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -54,6 +58,78 @@ async def main():
     print(json.dumps({"pending_seen_by_b": len(pending), "call_id": pending[0]["call_id"] if pending else None,
                       "decided": decided, "approve_result": result}, ensure_ascii=False))
     await ga.stop(); await gb.stop()
+    await ca.aclose(); await cb.aclose()
+
+asyncio.run(main())
+'''
+
+STATE_CODE = r'''
+import asyncio, sys, json
+sys.path.insert(0, ".")
+from pathlib import Path
+from agent_harness.config import Settings
+from agent_harness.distributed_state import RedisAuditStore, RedisCancelSignal
+from agent_harness.errors import ModelError
+from agent_harness.messages import ToolCall
+from agent_harness.model import FakeModel, ModelResponse
+from agent_harness.runtime import AgentRuntime
+from agent_harness.storage import RedisSessionStore, create_redis_client
+from agent_harness.tools import ToolContext, ToolRegistry, ToolSpec
+
+class SlowModel:
+    async def complete(self, messages, tools=None, cancel_event=None):
+        for _ in range(200):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ModelError("请求已被取消")
+            await asyncio.sleep(0.05)
+        return ModelResponse(text="slow-done")
+
+async def main():
+    url = "redis://127.0.0.1:16380/0"
+    ca, cb = create_redis_client(url), create_redis_client(url)
+    prefix = "verify-dist"
+    # 审计原语：A 侧 registry 执行工具后，B 侧 store 读到同一记录（带上限封顶语义）
+    audit_a = RedisAuditStore(ca, prefix=prefix, max_records=3)
+    audit_b = RedisAuditStore(cb, prefix=prefix, max_records=1000)
+    registry = ToolRegistry(audit_store=audit_a)
+    async def _echo(text: str) -> str:
+        return text
+    registry.register(ToolSpec(name="echo_note", description="t",
+        parameters={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}, func=_echo))
+    for i in range(4):
+        await registry.execute(ToolCall(f"ac{i}", "echo_note", {"text": f"v{i}"}),
+                               ToolContext(session_id="audit-sess", user_id="alice"))
+    audit_records = await audit_b.read_recent(10)
+    # 取消原语：真实 Redis 双 runtime，B 的 cancel_async 中止 A 的慢 Turn
+    settings = Settings(data_dir=Path(".verify-state-data"))
+    runtime_a = AgentRuntime(settings=settings, model=SlowModel(), registry=ToolRegistry(),
+                             store=RedisSessionStore(ca, prefix=prefix),
+                             cancel_signal=RedisCancelSignal(ca, prefix=prefix))
+    runtime_b = AgentRuntime(settings=settings, model=FakeModel(), registry=ToolRegistry(),
+                             store=RedisSessionStore(cb, prefix=prefix),
+                             cancel_signal=RedisCancelSignal(cb, prefix=prefix))
+    no_hit = await runtime_b.cancel_async("cancel-sess")
+    task = asyncio.create_task(runtime_a.run_turn("cancel-sess", "慢慢想"))
+    registered = ""
+    for _ in range(100):
+        registered = await runtime_b.cancel_signal.running_run_id("cancel-sess") or ""
+        if registered:
+            break
+        await asyncio.sleep(0.05)
+    hit = await runtime_b.cancel_async("cancel-sess") if registered else False
+    result = await asyncio.wait_for(task, timeout=15)
+    runtime_a.model = FakeModel(script=[ModelResponse(text="后续正常完成")])
+    result2 = await asyncio.wait_for(runtime_a.run_turn("cancel-sess", "后续问题"), timeout=15)
+    print(json.dumps({
+        "audit_call_ids": [r.get("call_id") for r in audit_records],
+        "audit_tools": [r.get("tool") for r in audit_records],
+        "cancel_no_hit_before_run": no_hit,
+        "cancel_registered": bool(registered),
+        "cancel_hit": hit,
+        "cancel_cancelled": result.cancelled,
+        "next_turn_cancelled": result2.cancelled,
+        "next_turn_text": result2.text,
+    }, ensure_ascii=False))
     await ca.aclose(); await cb.aclose()
 
 asyncio.run(main())
@@ -158,6 +234,70 @@ def main():
         evidence["checks"]["owner_visible_filter"] = (
             "dist-sess-1" not in json.loads(lb).get("sessions", [])
             and "dist-sess-1" in json.loads(la).get("sessions", []))
+
+        # 健康披露：双进程三后端均为 redis（v0.4.0 外置开关可核验）
+        evidence["checks"]["oop_backends_redis_both"] = all(
+            h.get(k) == "redis"
+            for h in (evidence["health_a"], evidence["health_b"])
+            for k in ("audit_backend", "sse_backend", "cancel_backend")
+        )
+
+        # SSE 跨副本（真实 HTTP 流）：B 订阅 dist-sse，A 发 prompt，B 收到 turn_started
+        sse_frames: list[str] = []
+
+        def read_sse_b() -> None:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{PORT_B}/v1/sessions/dist-sse/events",
+                headers={"Authorization": "Bearer alice-key"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    for _ in range(40):
+                        line = resp.readline().decode(errors="replace").strip()
+                        if line.startswith("data:"):
+                            sse_frames.append(line)
+                            if "turn_started" in line:
+                                return
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:  # 证据优先：记入帧列表便于定位
+                sse_frames.append(f"sse-error: {type(exc).__name__}: {exc}")
+
+        sse_thread = threading.Thread(target=read_sse_b, daemon=True)
+        sse_thread.start()
+        # 等 B 订阅帧就绪（订阅在 Redis 频道建立后，无帧也可能已建立，给足等待）
+        for _ in range(40):
+            if any("subscribed" in f for f in sse_frames):
+                break
+            time.sleep(0.25)
+        sp, _sb = call(PORT_A, "POST", "/v1/rpc",
+                      {"id": "sse1", "method": "prompt", "params": {"sessionId": "dist-sse", "message": "你好"}},
+                      "alice-key")
+        sse_thread.join(timeout=20)
+        evidence["sse_prompt_code"] = sp
+        evidence["sse_frames_head"] = [f[:160] for f in sse_frames[:5]]
+        evidence["checks"]["sse_cross_replica_real_http"] = (
+            sp == 200
+            and any("subscribed" in f for f in sse_frames)
+            and any("turn_started" in f for f in sse_frames)
+        )
+
+        # 审计/取消原语（真实 Redis，双客户端=双副本；含上限封顶与不误杀断言）
+        _, out = run([PY, "-c", STATE_CODE], timeout=90)
+        evidence["state_raw"] = out.strip()[-1200:]
+        slines = [l for l in out.splitlines() if l.strip().startswith("{")]
+        state = json.loads(slines[-1]) if slines else {}
+        evidence["state"] = state
+        evidence["checks"]["audit_cross_replica_real"] = (
+            state.get("audit_call_ids") == ["ac1", "ac2", "ac3"]
+            and state.get("audit_tools") == ["echo_note"] * 3
+        )
+        evidence["checks"]["cancel_cross_replica_real"] = (
+            state.get("cancel_no_hit_before_run") is False
+            and state.get("cancel_registered") is True
+            and state.get("cancel_hit") is True
+            and state.get("cancel_cancelled") is True
+            and state.get("next_turn_cancelled") is False
+            and state.get("next_turn_text") == "后续正常完成"
+        )
 
         evidence["all_passed"] = all(evidence["checks"].values())
         outdir = os.path.join(ROOT, "docs", "evidence")

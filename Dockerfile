@@ -7,8 +7,10 @@ COPY pyproject.toml README.md ./
 COPY agent_harness ./agent_harness
 COPY frontend ./frontend
 
-RUN pip install --upgrade pip \
- && pip install ".[redis,otel]"
+# PIP_INDEX_URL 可覆盖为镜像源（如国内 aliyun/tuna）加速构建，默认官方源
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --upgrade pip --index-url "$PIP_INDEX_URL" \
+ && pip install ".[redis,otel]" --index-url "$PIP_INDEX_URL"
 
 RUN useradd -m harness \
  && mkdir -p /data/sessions \

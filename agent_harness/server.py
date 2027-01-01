@@ -43,6 +43,11 @@ from agent_harness.auth import (
 from agent_harness.builtin_tools import FileNoteStore, builtin_plugin
 from agent_harness.config import Settings
 from agent_harness.deepagents_adapter import available_backends
+from agent_harness.distributed_state import (
+    RedisAuditStore,
+    RedisCancelSignal,
+    RedisEventBus,
+)
 from agent_harness.errors import HarnessError
 from agent_harness.model import FakeModel, OpenAICompatibleModel
 from agent_harness.observability import configure_logging, setup_tracing
@@ -92,10 +97,11 @@ MAX_BODY_BYTES = 1_000_000
 ANON_ADMIN = Principal(user_id="anonymous", roles=(ROLE_ADMIN,), auth_mode="none")
 
 
-def build_registry(settings: Settings, approval_gate: Any = None) -> ToolRegistry:
+def build_registry(settings: Settings, approval_gate: Any = None, audit_store: Any = None) -> ToolRegistry:
     registry = ToolRegistry(
         default_timeout_seconds=settings.tool_timeout_seconds,
         approval_gate=approval_gate,
+        audit_store=audit_store,
     )
     container = PluginContainer(registry)
     note_store = FileNoteStore(settings.notes_path) if settings.notes_path else None
@@ -124,7 +130,7 @@ def build_app(
     configure_logging(settings.log_level)
     if settings.otel_enabled:
         setup_tracing(settings.otel_endpoint)
-    # 共享 Redis 客户端：配置 AGENT_REDIS_URL 时会话/审批/限流/归属四类状态跨副本共享；
+    # 共享 Redis 客户端：配置 AGENT_REDIS_URL 时会话/审批/限流/归属/审计/SSE/取消跨副本共享；
     # 测试可注入同一 fakeredis 客户端双开两 app 模拟多副本（不需要真实 Redis）。
     shared_redis = redis_client
     if shared_redis is None and settings.redis_url and store is None:
@@ -134,7 +140,11 @@ def build_app(
         redis_client=shared_redis,
         redis_prefix=settings.redis_prefix,
     )
-    registry = build_registry(settings, approval_gate=approval_gate)
+    audit_store = (
+        RedisAuditStore(shared_redis, prefix=settings.redis_prefix, max_records=settings.audit_max_records)
+        if shared_redis is not None else None
+    )
+    registry = build_registry(settings, approval_gate=approval_gate, audit_store=audit_store)
     if store is None:
         if shared_redis is not None:
             store = RedisSessionStore(shared_redis, prefix=settings.redis_prefix)
@@ -153,6 +163,10 @@ def build_app(
         facade_model = FakeModel()
     facade = HarnessFacade(settings, registry, store=store, model=facade_model)
     metrics = facade.runtime.metrics
+    # v0.4.0 进程外三件套：分布式时注入取消信号与事件总线；单机保持 None 走本地路径。
+    event_bus = RedisEventBus(shared_redis, prefix=settings.redis_prefix) if shared_redis is not None else None
+    if shared_redis is not None:
+        facade.runtime.cancel_signal = RedisCancelSignal(shared_redis, prefix=settings.redis_prefix)
 
     auth_provider = build_auth_provider(settings.api_token, settings.api_keys_json, settings.api_keys_file)
     distributed = shared_redis is not None
@@ -173,6 +187,11 @@ def build_app(
         sid = str(payload.get("session_id") or "")
         for q in list(subscribers.get(sid, [])):
             await q.put(payload)
+        if event_bus is not None and sid:
+            try:
+                await event_bus.publish(sid, payload)
+            except Exception:
+                logger.exception("redis event bus publish failed session=%s", sid)
 
     async def _approval_notifier(payload: dict[str, Any]) -> None:
         sid = str(payload.get("session_id") or "")
@@ -257,29 +276,56 @@ def build_app(
             if distributed:
                 await approval_gate.stop()
 
-    app = FastAPI(title="Agent Harness", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="Agent Harness", version="0.4.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.facade = facade
     app.state.registry = registry
     app.state.store = store
     app.state.store_backend = store_backend
+    app.state.audit_store = audit_store
+    app.state.event_bus = event_bus
+    app.state.cancel_signal = facade.runtime.cancel_signal
     app.state.subscribers = subscribers
     app.state.approval_gate = approval_gate
     app.state.metrics = metrics
     app.state.auth_provider = auth_provider
     app.state.session_owners = owners
 
-    @app.middleware("http")
-    async def guardrail(request: Request, call_next):
-        if request.url.path.startswith("/v1/"):
-            ip = request.client.host if request.client else "-"
-            if await rate_limited(ip):
-                metrics.inc("agent_harness_http_rate_limited_total")
-                return JSONResponse({"detail": "请求过于频繁，请稍后再试"}, status_code=429)
-            length = request.headers.get("content-length")
-            if length and int(length) > MAX_BODY_BYTES:
-                return JSONResponse({"detail": "请求体过大"}, status_code=413)
-        return await call_next(request)
+    class GuardrailMiddleware:
+        """纯 ASGI 限流/体积守卫：不得用 BaseHTTPMiddleware。
+
+        BaseHTTPMiddleware 会把流式响应缓冲至上游结束才下发第一帧，
+        SSE(/v1/sessions/{id}/events) 在其下永不实时（v0.4.0 双 app 实测定位）；
+        纯 ASGI 中间件逐帧透传 send，SSE 心跳与事件均可实时到达客户端。
+        """
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") == "http" and str(scope.get("path", "")).startswith("/v1/"):
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in scope.get("headers") or []
+                }
+                length = headers.get("content-length")
+                if length:
+                    try:
+                        too_big = int(length) > MAX_BODY_BYTES
+                    except ValueError:
+                        too_big = False
+                    if too_big:
+                        await JSONResponse({"detail": "请求体过大"}, status_code=413)(scope, receive, send)
+                        return
+                client = scope.get("client") or ["-"]
+                ip = str(client[0])
+                if await rate_limited(ip):
+                    metrics.inc("agent_harness_http_rate_limited_total")
+                    await JSONResponse({"detail": "请求过于频繁，请稍后再试"}, status_code=429)(scope, receive, send)
+                    return
+            await self._inner(scope, receive, send)
+
+    app.add_middleware(GuardrailMiddleware)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -292,6 +338,9 @@ def build_app(
             "auth_required": auth_provider is not None,
             "auth_mode": auth_provider.mode if auth_provider else "none",
             "store_backend": store_backend,
+            "audit_backend": "redis" if audit_store is not None else "memory",
+            "sse_backend": "redis" if event_bus is not None else "memory",
+            "cancel_backend": "redis" if facade.runtime.cancel_signal is not None else "memory",
             "rag_enabled": settings.rag_enabled,
             "otel_enabled": settings.otel_enabled,
             "tls_enabled": settings.tls_enabled,
@@ -323,8 +372,12 @@ def build_app(
         principal = authenticate(authorization)
         require_role(principal, ROLE_AUDITOR)
         await enforce_quota(principal)
-        records = registry.audit.records[-max(1, min(limit, 1000)):]
-        return {"records": records, "total_returned": len(records)}
+        capped = max(1, min(limit, 1000))
+        if audit_store is not None:
+            records = await audit_store.read_recent(capped)
+        else:
+            records = registry.audit.records[-capped:]
+        return {"records": records, "total_returned": len(records), "backend": "redis" if audit_store is not None else "memory"}
 
     @app.get("/v1/approvals")
     async def list_approvals(authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -379,7 +432,7 @@ def build_app(
                 params = CancelParams(**req.params)
                 if not await owners_can_access(params.session_id, principal):
                     return JSONResponse({"id": rid, "error": {"code": -32000, "message": "无权访问该会话"}}, status_code=403)
-                ok = facade.runtime.cancel(params.session_id)
+                ok = await facade.runtime.cancel_async(params.session_id)
                 return JSONResponse({"id": rid, "result": {"cancelled": ok}})
             if req.method == "health":
                 return JSONResponse({"id": rid, "result": await health()})
@@ -400,6 +453,20 @@ def build_app(
         await enforce_quota(principal)
 
         async def gen():
+            if event_bus is not None:
+                subscription = event_bus.open_subscription(session_id)
+                await subscription.start()
+                try:
+                    yield f"data: {json.dumps({'type': 'subscribed', 'session_id': session_id})}\n\n"
+                    while not await request.is_disconnected():
+                        try:
+                            payload = await subscription.next_event(timeout=15)
+                            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        except TimeoutError:
+                            yield ": keep-alive\n\n"
+                finally:
+                    await subscription.aclose()
+                return
             q: asyncio.Queue = asyncio.Queue()
             subscribers.setdefault(session_id, []).append(q)
             try:

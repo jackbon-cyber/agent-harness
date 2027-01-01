@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
         - name: agent-harness
-          image: agent-harness:0.3.0
+          image: agent-harness:0.4.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8090

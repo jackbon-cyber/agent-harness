@@ -61,6 +61,7 @@ class Settings:
     tls_key_file: str = ""  # AGENT_TLS_KEY_FILE
     approval_webhook_url: str = ""  # AGENT_APPROVAL_WEBHOOK_URL
     approval_webhook_secret: str = ""  # AGENT_APPROVAL_WEBHOOK_SECRET（HMAC）
+    audit_max_records: int = 1000  # AGENT_AUDIT_MAX_RECORDS（Redis 审计 List 封顶，默认与端点上限一致）
 
     @property
     def llm_enabled(self) -> bool:
@@ -107,6 +108,7 @@ class Settings:
             tls_key_file=os.getenv("AGENT_TLS_KEY_FILE", ""),
             approval_webhook_url=os.getenv("AGENT_APPROVAL_WEBHOOK_URL", ""),
             approval_webhook_secret=os.getenv("AGENT_APPROVAL_WEBHOOK_SECRET", ""),
+            audit_max_records=int(os.getenv("AGENT_AUDIT_MAX_RECORDS", "1000")),
         )
 
     @property

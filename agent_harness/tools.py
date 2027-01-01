@@ -159,25 +159,48 @@ class TimeoutExecuteStep:
         await nxt(ctx)
 
 
-class AuditStep:
-    """步骤5：审计（执行前后各落一条；异常时以 error 字段记录后重抛，不吞异常）。"""
+LOCAL_AUDIT_MAX_RECORDS = 1000
 
-    def __init__(self):
+
+class AuditStep:
+    """步骤5：审计（执行前后各落一条；异常时以 error 字段记录后重抛，不吞异常）。
+
+    配置 Redis 审计存储后记录同时外置共享（任一副本的 /v1/audit 可见）；
+    本地 `records` 视图保留至上限截尾，保既有同步读取兼容。审计存储写失败
+    只记日志、不改变工具执行结果（与事件汇 `_emit` 同语义，业务异常照常重抛）。
+    """
+
+    def __init__(self, store: Any = None):
         self.records: list[dict[str, Any]] = []
+        self._store = store
+
+    @property
+    def distributed(self) -> bool:
+        return self._store is not None
+
+    async def _record(self, record: dict[str, Any]) -> None:
+        self.records.append(record)
+        if len(self.records) > LOCAL_AUDIT_MAX_RECORDS:
+            del self.records[: len(self.records) - LOCAL_AUDIT_MAX_RECORDS]
+        if self._store is not None:
+            try:
+                await self._store.append(record)
+            except Exception:
+                logger.exception("audit store append failed tool=%s call_id=%s", record.get("tool"), record.get("call_id"))
 
     async def run(self, ctx: PipelineContext, nxt: Callable[[PipelineContext], Awaitable[None]]) -> None:
         started = time.time()
         try:
             await nxt(ctx)
         except ToolError as exc:
-            self.records.append({
+            await self._record({
                 "tool": ctx.call.name, "call_id": ctx.call.call_id,
                 "session_id": ctx.tool_context.session_id, "user_id": ctx.tool_context.user_id,
                 "status": "error", "error": str(exc), "recoverable": exc.recoverable,
                 "cost_ms": int((time.time() - started) * 1000),
             })
             raise
-        self.records.append({
+        await self._record({
             "tool": ctx.call.name, "call_id": ctx.call.call_id,
             "session_id": ctx.tool_context.session_id, "user_id": ctx.tool_context.user_id,
             "status": "ok", "cost_ms": int((time.time() - started) * 1000),
@@ -220,10 +243,15 @@ def validate_arguments(tool_name: str, schema: dict[str, Any], arguments: dict[s
 class ToolRegistry:
     """工具注册表：统一入口 execute()，重复注册与依赖问题在启动期暴露。"""
 
-    def __init__(self, default_timeout_seconds: float = 30.0, approval_gate: ApprovalGate | None = None):
+    def __init__(
+        self,
+        default_timeout_seconds: float = 30.0,
+        approval_gate: ApprovalGate | None = None,
+        audit_store: Any = None,
+    ):
         self._by_name: dict[str, ToolSpec] = {}
         self._approval_gate = approval_gate or AutoApprovalGate()
-        self.audit = AuditStep()
+        self.audit = AuditStep(store=audit_store)
         self._pipeline: list[PipelineStep] = [
             self.audit,
             LookupStep(self),

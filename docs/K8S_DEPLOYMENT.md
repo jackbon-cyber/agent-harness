@@ -40,7 +40,7 @@ kubectl -n agent-harness logs deploy/agent-harness -f
 
 ## 5. 单副本约束（务必遵守）
 
-当前 `replicas: 1` 且 `strategy: Recreate` 是**刻意设计而非保守设置**：会话存储为本地 JSONL + 进程内锁、限流/指标/审批为进程内状态，多副本会数据脑裂。横向扩容前置改造见 `docs/INTEGRATION_GUIDE.md` 第 5 节与 `docs/PRODUCTION_STATUS.md` U1–U4。PVC 使用 `ReadWriteOnce`（5Gi），与单副本匹配。
+当前 `replicas: 1` 且 `strategy: Recreate` 是**未预置 Redis 的保守默认**：默认 JSONL 为单机路径。注入 `AGENT_REDIS_URL`（ConfigMap）后会话/审批/限流/归属/审计/SSE/取消七类状态均跨副本共享（v0.4.0，真实 Redis 双进程验证），可将 replicas>1 且无需粘性路由；指标计数按副本抓取属正常模型。PVC 使用 `ReadWriteOnce`（5Gi），与单机 JSONL 路径匹配（Redis 路径不依赖 PVC）。
 
 ## 6. 升级与回滚
 

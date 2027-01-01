@@ -11,7 +11,7 @@ from agent_harness.runtime import AgentRuntime, HarnessFacade, TurnResult
 from agent_harness.storage import RedisSessionStore, SessionStoreProtocol
 from agent_harness.tools import Plugin, PluginContainer, ToolRegistry, ToolSpec
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "AgentRuntime",

@@ -4,9 +4,13 @@
     "both_redis_backend": true,
     "quota_shared": true,
     "owner_cross_replica_403": true,
-    "owner_visible_filter": true
+    "owner_visible_filter": true,
+    "oop_backends_redis_both": true,
+    "sse_cross_replica_real_http": true,
+    "audit_cross_replica_real": true,
+    "cancel_cross_replica_real": true
   },
-  "docker_run": "d09c0dcd587393abd637397ba87705529eafc27ad0cc3b58bb09f48e52f5ab7b",
+  "docker_run": "35c37a8f4c7552529637cc214a4c63abcc5984261e9d52e8b8df21bc517e0dc5",
   "gate_raw": "{\"pending_seen_by_b\": 1, \"call_id\": \"rc1\", \"decided\": true, \"approve_result\": true}",
   "gate": {
     "pending_seen_by_b": 1,
@@ -31,6 +35,9 @@
     "auth_required": true,
     "auth_mode": "apikey",
     "store_backend": "redis",
+    "audit_backend": "redis",
+    "sse_backend": "redis",
+    "cancel_backend": "redis",
     "rag_enabled": false,
     "otel_enabled": false,
     "tls_enabled": false,
@@ -53,6 +60,9 @@
     "auth_required": true,
     "auth_mode": "apikey",
     "store_backend": "redis",
+    "audit_backend": "redis",
+    "sse_backend": "redis",
+    "cancel_backend": "redis",
     "rag_enabled": false,
     "otel_enabled": false,
     "tls_enabled": false,
@@ -67,5 +77,29 @@
     200,
     403
   ],
+  "sse_prompt_code": 200,
+  "sse_frames_head": [
+    "data: {\"type\": \"subscribed\", \"session_id\": \"dist-sse\"}",
+    "data: {\"type\": \"turn_started\", \"run_id\": \"run_aaaea2d100d84926\", \"session_id\": \"dist-sse\"}"
+  ],
+  "state_raw": "{\"audit_call_ids\": [\"ac1\", \"ac2\", \"ac3\"], \"audit_tools\": [\"echo_note\", \"echo_note\", \"echo_note\"], \"cancel_no_hit_before_run\": false, \"cancel_registered\": true, \"cancel_hit\": true, \"cancel_cancelled\": true, \"next_turn_cancelled\": false, \"next_turn_text\": \"后续正常完成\"}",
+  "state": {
+    "audit_call_ids": [
+      "ac1",
+      "ac2",
+      "ac3"
+    ],
+    "audit_tools": [
+      "echo_note",
+      "echo_note",
+      "echo_note"
+    ],
+    "cancel_no_hit_before_run": false,
+    "cancel_registered": true,
+    "cancel_hit": true,
+    "cancel_cancelled": true,
+    "next_turn_cancelled": false,
+    "next_turn_text": "后续正常完成"
+  },
   "all_passed": true
 }
