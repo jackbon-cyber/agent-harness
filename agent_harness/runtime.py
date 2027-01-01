@@ -19,10 +19,12 @@ from typing import Any, Awaitable, Callable
 from agent_harness.config import Settings
 from agent_harness.context import Compactor, build_summary_messages
 from agent_harness.errors import HarnessError, ModelError, PermissionDeniedError, ToolError
-from agent_harness.messages import ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL, Message
+from agent_harness.messages import ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL, Message, validate_pairing
 from agent_harness.model import ModelClient
+from agent_harness.observability import Metrics, trace_id_ctx
 from agent_harness.session import (
     EVENT_ASSISTANT_MESSAGE,
+    EVENT_COMPACTION,
     EVENT_TOOL_RESULT,
     EVENT_TURN_CANCELLED,
     EVENT_TURN_COMPLETED,
@@ -49,6 +51,9 @@ class TurnResult:
     compacted: bool
     cancelled: bool = False
     error: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_ms: int = 0
 
 
 @dataclass
@@ -65,6 +70,7 @@ class AgentRuntime:
     registry: ToolRegistry
     store: SessionStore
     compactor: Compactor | None = None
+    metrics: Metrics = field(default_factory=Metrics)
     _cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -76,7 +82,12 @@ class AgentRuntime:
             )
 
     async def _summarize_history(self, old: list[Message]) -> str:
+        started = time.time()
+        self.metrics.inc("agent_harness_model_calls_total")
         response = await self.model.complete(build_summary_messages(old))
+        self.metrics.observe_ms("agent_harness_model_seconds", (time.time() - started) * 1000)
+        usage = response.usage or {}
+        self.metrics.add_tokens(int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
         return response.text.strip() or "（摘要为空，保留最近对话）"
 
     def cancel(self, session_id: str) -> bool:
@@ -99,9 +110,11 @@ class AgentRuntime:
         from agent_harness.session import new_id
 
         run_id = new_id("run_")
+        token = trace_id_ctx.set(run_id)
         cancel_event = asyncio.Event()
         self._cancel_events[session_id] = cancel_event
         started = time.time()
+        self.metrics.inc("agent_harness_turns_total")
         try:
             await self.store.append(session_id, Event(type=EVENT_TURN_STARTED, data={"run_id": run_id}))
             await self.store.append(session_id, Event(type=EVENT_USER_MESSAGE, data={"content": user_text}))
@@ -110,19 +123,43 @@ class AgentRuntime:
             history, incomplete = await self._load_history(session_id)
             messages: list[Message] = [Message(role=ROLE_SYSTEM, content=system_prompt)] + history
             assert self.compactor is not None
-            messages, compacted = await self.compactor.compact_if_needed(messages)
+            outcome = await self.compactor.compact_detailed(messages)
+            messages = outcome.messages
+            compacted = outcome.compacted
+            if compacted:
+                self.metrics.inc("agent_harness_compactions_total")
 
             result = await self._loop(session_id, run_id, messages, user_id, cancel_event, on_event)
             result.compacted = compacted
+            result.cost_ms = int((time.time() - started) * 1000)
+            self.metrics.observe_ms("agent_harness_turn_seconds", result.cost_ms)
+            # 压缩快照在 Turn 收尾时落盘：快照包含 system 之外的完整有效上下文
+            # （摘要+保留段+本轮新增的已配对消息），重启恢复直接以此为基线。
+            if compacted and not cancel_event.is_set():
+                snapshot_msgs = [m for m in messages if m.role != ROLE_SYSTEM]
+                if validate_pairing(snapshot_msgs):
+                    # 仍有未配对（多为最后一轮工具未返回已由 Loop 保证配对，此处防御性跳过落盘）
+                    logger.warning("compaction snapshot skipped: unpaired calls remain")
+                else:
+                    await self.store.append(session_id, Event(type=EVENT_COMPACTION, data={
+                        "run_id": run_id,
+                        "summary": outcome.summary,
+                        "dropped_count": outcome.dropped_count,
+                        "snapshot": [m.to_dict() for m in snapshot_msgs],
+                    }))
             if cancel_event.is_set():
                 await self.store.append(session_id, Event(type=EVENT_TURN_CANCELLED, data={"run_id": run_id}))
+                self.metrics.inc("agent_harness_turns_cancelled_total")
             else:
                 await self.store.append(session_id, Event(type=EVENT_TURN_COMPLETED, data={"run_id": run_id, "rounds": result.rounds}))
-            logger.info("turn done session=%s run=%s rounds=%s cost_ms=%s incomplete_history=%s",
-                        session_id, run_id, result.rounds, int((time.time() - started) * 1000), incomplete)
+                if result.error:
+                    self.metrics.inc("agent_harness_turns_error_total")
+            extra = {"run_id": run_id, "session_id": session_id, "rounds": result.rounds, "cost_ms": result.cost_ms}
+            logger.info("turn done rounds=%s incomplete_history=%s", result.rounds, incomplete, extra=extra)
             return result
         finally:
             self._cancel_events.pop(session_id, None)
+            trace_id_ctx.reset(token)
 
     async def _load_history(self, session_id: str) -> tuple[list[Message], bool]:
         events = await self.store.read_events(session_id)
@@ -146,15 +183,26 @@ class AgentRuntime:
         on_event: EventSink | None,
     ) -> TurnResult:
         tool_calls_made = 0
+        prompt_tokens = 0
+        completion_tokens = 0
         rounds = 0
         for round_no in range(1, self.settings.max_rounds + 1):
             rounds = round_no
             if cancel_event.is_set():
-                return TurnResult(run_id, session_id, "", rounds, tool_calls_made, False, cancelled=True)
+                return TurnResult(run_id, session_id, "", rounds, tool_calls_made, False, cancelled=True, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+            model_started = time.time()
+            self.metrics.inc("agent_harness_model_calls_total")
             try:
                 response = await self.model.complete(messages, tools=self.registry.schemas(), cancel_event=cancel_event)
             except ModelError as exc:
-                return TurnResult(run_id, session_id, f"模型调用失败：{exc}", rounds, tool_calls_made, False, error=str(exc))
+                self.metrics.inc("agent_harness_model_errors_total")
+                return TurnResult(run_id, session_id, f"模型调用失败：{exc}", rounds, tool_calls_made, False, error=str(exc), prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+            self.metrics.observe_ms("agent_harness_model_seconds", (time.time() - model_started) * 1000)
+            _usage = response.usage or {}
+            _p, _c = int(_usage.get("prompt_tokens") or 0), int(_usage.get("completion_tokens") or 0)
+            prompt_tokens += _p
+            completion_tokens += _c
+            self.metrics.add_tokens(_p, _c)
             assistant = Message(role=ROLE_ASSISTANT, content=response.text, tool_calls=response.tool_calls)
             messages.append(assistant)
             await self.store.append(
@@ -167,7 +215,7 @@ class AgentRuntime:
             await self._emit(on_event, {"type": "assistant", "run_id": run_id, "round": round_no, "text": response.text,
                                         "tool_calls": [c.name for c in response.tool_calls]})
             if not response.tool_calls:
-                return TurnResult(run_id, session_id, response.text, rounds, tool_calls_made, False)
+                return TurnResult(run_id, session_id, response.text, rounds, tool_calls_made, False, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
             # 同轮工具调用并行执行，逐个按 call_id 配对回填
             outcomes = await asyncio.gather(
                 *[self._execute_one(session_id, call, user_id, cancel_event, on_event) for call in response.tool_calls],
@@ -190,19 +238,27 @@ class AgentRuntime:
                     Event(type=EVENT_TOOL_RESULT, data={"tool_call_id": call.call_id, "name": call.name, "content": content}),
                 )
         return TurnResult(run_id, session_id, "已达到最大循环次数，任务强制收尾。", rounds, tool_calls_made, False,
-                          error=f"超过 max_rounds={self.settings.max_rounds}")
+                          error=f"超过 max_rounds={self.settings.max_rounds}", prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
 
     async def _execute_one(self, session_id: str, call: Any, user_id: str, cancel_event: asyncio.Event, on_event: EventSink | None) -> Any:
         await self._emit(on_event, {"type": "tool_call", "session_id": session_id, "tool": call.name, "call_id": call.call_id, "arguments": call.arguments})
         context = ToolContext(session_id=session_id, user_id=user_id, cancel_event=cancel_event)
+        started = time.time()
+        self.metrics.inc("agent_harness_tool_calls_total")
         try:
             result = await self.registry.execute(call, context)
         except PermissionDeniedError:
+            self.metrics.inc("agent_harness_tool_denied_total")
+            self.metrics.observe_ms("agent_harness_tool_seconds", (time.time() - started) * 1000)
             raise
         except ToolError as exc:
+            self.metrics.observe_ms("agent_harness_tool_seconds", (time.time() - started) * 1000)
             if not exc.recoverable:
+                self.metrics.inc("agent_harness_tool_denied_total")
                 raise PermissionDeniedError(str(exc)) from exc
+            self.metrics.inc("agent_harness_tool_errors_total")
             return exc
+        self.metrics.observe_ms("agent_harness_tool_seconds", (time.time() - started) * 1000)
         await self._emit(on_event, {"type": "tool_result", "session_id": session_id, "tool": call.name, "call_id": call.call_id})
         return result
 
@@ -237,6 +293,7 @@ class HarnessFacade:
                 api_key=settings.llm_api_key,
                 model=settings.llm_model,
                 timeout_seconds=settings.llm_timeout_seconds,
+                max_retries=settings.model_max_retries,
             )
         else:
             raise HarnessError(

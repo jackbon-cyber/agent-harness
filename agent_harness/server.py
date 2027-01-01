@@ -1,38 +1,55 @@
 # agent_harness/server.py
 """服务化入口（文章 §八 Protocol）：FastAPI 适配统一协议 + SSE 事件流。
 
-为什么单独 Adapter 层：Runtime 不感知 HTTP；同一 Runtime 可挂 Web/IDE/CLI。
-鉴权：AGENT_HARNESS_API_TOKEN 非空时所有 /v1 接口要求 Bearer；为空仅本地开发。
+生产基线（harden-production）：
+- 鉴权常量时间比较（secrets.compare_digest）；支持 Header 与 SSE 的 ?token= 通道；
+- IP 限流 + 请求体上限；结构化日志与 /metrics、/v1/metrics、/v1/audit 可观测端点；
+- 审批门禁 ApprovalManagerGate：决策先落盘审计事件再放行，超时 fail-closed。
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import secrets
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
+from agent_harness.approvals import ApprovalManagerGate
 from agent_harness.builtin_tools import builtin_plugin
 from agent_harness.config import Settings
 from agent_harness.deepagents_adapter import available_backends
 from agent_harness.errors import HarnessError
 from agent_harness.model import FakeModel, OpenAICompatibleModel
-from agent_harness.protocol import CancelParams, JsonRpcRequest, PromptParams, PromptResult
+from agent_harness.observability import configure_logging
+from agent_harness.protocol import ApprovalDecision, CancelParams, JsonRpcRequest, PromptParams, PromptResult
 from agent_harness.runtime import HarnessFacade
-from agent_harness.session import SessionStore, new_id
+from agent_harness.session import (
+    EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
+    Event,
+    SessionStore,
+    new_id,
+)
 from agent_harness.tools import PluginContainer, ToolRegistry
 
 logger = logging.getLogger("agent_harness.server")
 
 FRONTEND_PATH = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+MAX_BODY_BYTES = 1_000_000
 
 
-def build_registry(settings: Settings) -> ToolRegistry:
-    registry = ToolRegistry(default_timeout_seconds=settings.tool_timeout_seconds)
+def build_registry(settings: Settings, approval_gate: Any = None) -> ToolRegistry:
+    registry = ToolRegistry(
+        default_timeout_seconds=settings.tool_timeout_seconds,
+        approval_gate=approval_gate,
+    )
     container = PluginContainer(registry)
     container.add(builtin_plugin())
     container.load_all()
@@ -41,28 +58,71 @@ def build_registry(settings: Settings) -> ToolRegistry:
 
 def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    registry = build_registry(settings)
+    configure_logging(settings.log_level)
+    approval_gate = ApprovalManagerGate(timeout_seconds=settings.approval_timeout_seconds)
+    registry = build_registry(settings, approval_gate=approval_gate)
     store = SessionStore(settings.data_dir)
 
     if model is not None:
         facade_model = model
     elif settings.llm_enabled:
-        facade_model = OpenAICompatibleModel(settings.llm_base_url, settings.llm_api_key, settings.llm_model, settings.llm_timeout_seconds)
+        facade_model = OpenAICompatibleModel(
+            settings.llm_base_url, settings.llm_api_key, settings.llm_model,
+            settings.llm_timeout_seconds, max_retries=settings.model_max_retries,
+        )
     else:
-        # 本地开发/测试：FakeModel 只回显收到/已结束，不冒充真实推理
         facade_model = FakeModel()
     facade = HarnessFacade(settings, registry, store=store, model=facade_model)
-    # 实时执行中的并发任务（SSE 订阅者队列）
+    metrics = facade.runtime.metrics
+
     subscribers: dict[str, list[asyncio.Queue]] = {}
+    rate_hits: dict[str, deque[float]] = defaultdict(deque)
 
     async def _sink(payload: dict[str, Any]) -> None:
         sid = str(payload.get("session_id") or "")
         for q in list(subscribers.get(sid, [])):
             await q.put(payload)
 
-    def require_auth(authorization: str | None) -> None:
-        if settings.api_token and authorization != f"Bearer {settings.api_token}":
+    async def _approval_notifier(payload: dict[str, Any]) -> None:
+        # 先落盘审计事件再通知订阅者/放行（decide_with_notify 的顺序契约）
+        sid = str(payload.get("session_id") or "")
+        etype = payload.get("type") or ""
+        if sid and etype in (EVENT_APPROVAL_REQUESTED, EVENT_APPROVAL_DECIDED):
+            await store.append(sid, Event(type=etype, data={
+                "call_id": payload.get("call_id", ""), "tool": payload.get("tool", ""),
+                "arguments": payload.get("arguments", {}), "approved": payload.get("approved"),
+                "reason": payload.get("reason", ""), "user_id": payload.get("user_id", ""),
+            }))
+        metrics.inc(f"agent_harness_{etype}_total" if etype else "agent_harness_approval_events_total")
+        await _sink(payload)
+
+    approval_gate.set_notifier(_approval_notifier)
+
+    def _token_ok(candidate: str | None) -> bool:
+        if not settings.api_token:
+            return True
+        if not candidate:
+            return False
+        return secrets.compare_digest(candidate, settings.api_token)
+
+    def require_auth(authorization: str | None, token_query: str | None = None) -> None:
+        if not settings.api_token:
+            return
+        presented = token_query or ""
+        if authorization and authorization.startswith("Bearer "):
+            presented = authorization[len("Bearer "):]
+        if not _token_ok(presented):
             raise HTTPException(status_code=401, detail="需要有效的 Bearer 令牌")
+
+    def rate_limited(ip: str) -> bool:
+        now = time.time()
+        hits = rate_hits[ip]
+        while hits and now - hits[0] > 60:
+            hits.popleft()
+        if len(hits) >= max(1, settings.rate_limit_per_minute):
+            return True
+        hits.append(now)
+        return False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -76,6 +136,20 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
     app.state.registry = registry
     app.state.store = store
     app.state.subscribers = subscribers
+    app.state.approval_gate = approval_gate
+    app.state.metrics = metrics
+
+    @app.middleware("http")
+    async def guardrail(request: Request, call_next):
+        if request.url.path.startswith("/v1/"):
+            ip = request.client.host if request.client else "-"
+            if rate_limited(ip):
+                metrics.inc("agent_harness_http_rate_limited_total")
+                return JSONResponse({"detail": "请求过于频繁，请稍后再试"}, status_code=429)
+            length = request.headers.get("content-length")
+            if length and int(length) > MAX_BODY_BYTES:
+                return JSONResponse({"detail": "请求体过大"}, status_code=413)
+        return await call_next(request)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -86,7 +160,37 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
             "tools": registry.names(),
             "backends": available_backends(),
             "auth_required": bool(settings.api_token),
+            "pending_approvals": len(approval_gate.pending()),
         }
+
+    @app.get("/metrics")
+    async def prometheus_metrics(authorization: str | None = Header(default=None)) -> PlainTextResponse:
+        require_auth(authorization)
+        return PlainTextResponse(metrics.prometheus_text(), media_type="text/plain")
+
+    @app.get("/v1/metrics")
+    async def json_metrics(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        require_auth(authorization)
+        return metrics.snapshot()
+
+    @app.get("/v1/audit")
+    async def audit(authorization: str | None = Header(default=None), limit: int = 100) -> dict[str, Any]:
+        require_auth(authorization)
+        records = registry.audit.records[-max(1, min(limit, 1000)):]
+        return {"records": records, "total_returned": len(records)}
+
+    @app.get("/v1/approvals")
+    async def list_approvals(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        require_auth(authorization)
+        return {"pending": approval_gate.pending()}
+
+    @app.post("/v1/approvals/{call_id}/decide")
+    async def decide_approval(call_id: str, body: ApprovalDecision, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        require_auth(authorization)
+        ok = await approval_gate.decide_with_notify(call_id, body.approved, body.reason)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"无待审批项: {call_id}")
+        return {"call_id": call_id, "approved": body.approved, "decided": True}
 
     @app.post("/v1/rpc")
     async def rpc(req: JsonRpcRequest, authorization: str | None = Header(default=None)) -> JSONResponse:
@@ -95,7 +199,9 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
         try:
             if req.method == "prompt":
                 params = PromptParams(**req.params)
-                # 订阅本会话事件到队列，SSE 端是另一路，本 RPC 本身同步返回结论
+                if len(params.message) > settings.max_message_chars:
+                    return JSONResponse({"id": rid, "error": {"code": -32600,
+                        "message": f"消息过长: {len(params.message)} > {settings.max_message_chars}"}}, status_code=400)
                 q: asyncio.Queue = asyncio.Queue()
                 subscribers.setdefault(params.session_id, []).append(q)
                 try:
@@ -112,6 +218,8 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
                     run_id=result.run_id, session_id=result.session_id, text=result.text,
                     rounds=result.rounds, tool_calls_made=result.tool_calls_made,
                     compacted=result.compacted, cancelled=result.cancelled, error=result.error,
+                    prompt_tokens=result.prompt_tokens, completion_tokens=result.completion_tokens,
+                    cost_ms=result.cost_ms,
                 ).model_dump()})
             if req.method == "cancel":
                 params = CancelParams(**req.params)
@@ -122,13 +230,13 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
             return JSONResponse({"id": rid, "error": {"code": -32601, "message": f"未知方法: {req.method}"}}, status_code=400)
         except HarnessError as exc:
             return JSONResponse({"id": rid, "error": {"code": -32000, "message": str(exc)}}, status_code=400)
-        except Exception as exc:  # noqa: BLE001 边界层统一转协议错误，不泄露栈
+        except Exception:
             logger.exception("rpc failed")
             return JSONResponse({"id": rid, "error": {"code": -32603, "message": "内部错误"}}, status_code=500)
 
     @app.get("/v1/sessions/{session_id}/events")
     async def session_events(session_id: str, request: Request, authorization: str | None = Header(default=None)) -> StreamingResponse:
-        require_auth(authorization)
+        require_auth(authorization, request.query_params.get("token"))
 
         async def gen():
             q: asyncio.Queue = asyncio.Queue()

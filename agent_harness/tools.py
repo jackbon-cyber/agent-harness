@@ -197,6 +197,17 @@ def validate_arguments(tool_name: str, schema: dict[str, Any], arguments: dict[s
         enum_values = spec.get("enum")
         if enum_values is not None and value not in enum_values:
             raise ToolValidationError(f"工具 {tool_name} 参数 {key} 不在允许枚举内: {enum_values}")
+        max_len = spec.get("maxLength")
+        if max_len is not None and isinstance(value, str) and len(value) > int(max_len):
+            raise ToolValidationError(f"工具 {tool_name} 参数 {key} 超过最大长度 {max_len}: {len(value)}")
+        for bound_key, cmp_fn in (("minimum", lambda a, b: a < b), ("maximum", lambda a, b: a > b)):
+            bound = spec.get(bound_key)
+            if bound is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
+                if cmp_fn(value, bound):
+                    raise ToolValidationError(f"工具 {tool_name} 参数 {key} 越界 {bound_key}={bound}: {value}")
+        max_items = spec.get("maxItems")
+        if max_items is not None and isinstance(value, list) and len(value) > int(max_items):
+            raise ToolValidationError(f"工具 {tool_name} 参数 {key} 超过最大条目 {max_items}: {len(value)}")
 
 
 # ---------------- Registry / Plugin Container ----------------

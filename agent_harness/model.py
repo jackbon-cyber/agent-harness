@@ -80,11 +80,12 @@ class OpenAICompatibleModel:
     避免接入方被单一 SDK 绑定；超时/重试/流式解析在本层统一治理。
     """
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout_seconds: float = 60.0):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout_seconds: float = 60.0, max_retries: int = 2):
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
         self._timeout = timeout_seconds
+        self._max_retries = max(0, max_retries)
 
     def _headers(self) -> dict[str, str]:
         return {"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"}
@@ -114,17 +115,27 @@ class OpenAICompatibleModel:
 
         if cancel_event is not None and cancel_event.is_set():
             raise ModelError("请求已被取消")
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(
-                    f"{self._base_url}{CHAT_COMPLETIONS_PATH}",
-                    headers=self._headers(),
-                    json=self._payload(messages, tools, stream=False),
-                )
-        except httpx.TimeoutException as exc:
-            raise ModelError(f"模型请求超时（>{self._timeout}s）: {exc}") from exc
-        except httpx.HTTPError as exc:
-            raise ModelError(f"模型请求失败: {exc}") from exc
+        last_exc: Exception | None = None
+        response = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    response = await client.post(
+                        f"{self._base_url}{CHAT_COMPLETIONS_PATH}",
+                        headers=self._headers(),
+                        json=self._payload(messages, tools, stream=False),
+                    )
+                if response.status_code not in (429, 500, 502, 503, 504) or attempt >= self._max_retries:
+                    break
+                last_exc = ModelError(f"模型返回 HTTP {response.status_code}: {response.text[:300]}")
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc:
+                last_exc = exc
+                if attempt >= self._max_retries:
+                    raise ModelError(f"模型请求失败（重试{self._max_retries}次后）: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise ModelError(f"模型请求失败: {exc}") from exc
+            await asyncio.sleep(0.5 * (2 ** attempt))
+        assert response is not None
         if response.status_code >= 400:
             raise ModelError(f"模型返回 HTTP {response.status_code}: {response.text[:300]}")
         data = response.json()

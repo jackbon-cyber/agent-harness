@@ -52,6 +52,18 @@ class Message:
             out["name"] = self.name
         return out
 
+    def to_dict(self) -> dict[str, Any]:
+        """序列化为可落盘 dict（压缩快照持久化专用，与 from_dict 对称）。"""
+        return {
+            "role": self.role,
+            "content": self.content,
+            "tool_call_id": self.tool_call_id,
+            "name": self.name,
+            "tool_calls": [
+                {"call_id": c.call_id, "name": c.name, "arguments": c.arguments} for c in self.tool_calls
+            ],
+        }
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Message":
         """从事件日志/外部协议还原消息（会话恢复路径）。"""

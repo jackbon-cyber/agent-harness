@@ -1,13 +1,15 @@
 # agent_harness/mcp.py
 """第六层·扩展接入层：MCP 接入（文章 §十）。
 
-为什么只做适配层不做传输：MCP 解决「发现与调用」标准化，不解决权限/审批/安全；
-治理仍走 ToolRegistry 的 Pipeline（ApprovalStep 等）。本模块负责：
-配置解析 → 工具发现（list_tools）→ 适配为内部 ToolSpec → 注册到 Registry。
-真实 MCP Server 的 stdio/HTTP 传输由接入方实现 McpClient 协议后注入。
+MCP 解决「发现与调用」标准化，不解决权限/审批/安全；治理仍走 ToolRegistry 的
+Pipeline（ApprovalStep 等）。本层负责：配置解析 → 工具发现（tools/list）→
+适配为内部 ToolSpec → 注册到 Registry。StdioMcpClient 用 asyncio 子进程做
+行分隔 JSON-RPC 真实传输（initialize/tools/list/tools/call），可对接任意
+标准 MCP Server；内存客户端仅供单测桩。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -115,6 +117,88 @@ async def register_mcp_servers(
         loaded.append(server.name)
     container.load_all()
     return loaded
+
+
+class StdioMcpClient:
+    """真实 MCP stdio 传输：按行 JSON-RPC 2.0 与子进程 Server 通信。
+
+    长连接复用：connect() 后 list_tools/call_tool 全部走同一进程，
+    close() 终止子进程。initialize 握手失败或响应解析失败均抛 ToolError，
+    禁止静默降级为空工具列表（接入方可据此决定是否启动）。
+    """
+
+    def __init__(self, timeout_seconds: float = 10.0):
+        self._timeout = timeout_seconds
+        self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._next_id = 1
+        self._lock = asyncio.Lock()
+
+    async def _ensure(self, server: McpServerConfig) -> asyncio.subprocess.Process:
+        proc = self._procs.get(server.name)
+        if proc is not None and proc.returncode is None:
+            return proc
+        if not server.command:
+            raise ToolError(f"MCP Server {server.name} 未配置 command，无法走 stdio")
+        proc = await asyncio.create_subprocess_exec(
+            server.command, *server.args,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, cwd=server.cwd or None,
+        )
+        self._procs[server.name] = proc
+        await self._request(server.name, proc, "initialize", {})
+        return proc
+
+    async def _request(self, server_name: str, proc: asyncio.subprocess.Process, method: str, params: dict[str, Any]) -> Any:
+        assert proc.stdin is not None and proc.stdout is not None
+        self._next_id += 1
+        req_id = self._next_id
+        line = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, ensure_ascii=False)
+        proc.stdin.write((line + "\n").encode("utf-8"))
+        await proc.stdin.drain()
+        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self._timeout)
+        if not raw:
+            err = await proc.stderr.read(2000) if proc.stderr else b""
+            raise ToolError(f"MCP Server {server_name} 无响应（method={method}）: {err.decode('utf-8', 'replace')[:500]}")
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except ValueError as exc:
+            raise ToolError(f"MCP Server {server_name} 返回非 JSON: {raw!r}") from exc
+        if payload.get("error"):
+            raise ToolError(f"MCP Server {server_name} 错误 method={method}: {payload['error']}")
+        return payload.get("result")
+
+    async def list_tools(self, server: McpServerConfig) -> list[McpToolDescriptor]:
+        async with self._lock:
+            proc = await self._ensure(server)
+            result = await self._request(server.name, proc, "tools/list", {})
+        tools = (result or {}).get("tools") or []
+        return [
+            McpToolDescriptor(
+                name=t.get("name", ""),
+                description=t.get("description", ""),
+                input_schema=t.get("inputSchema") or {},
+                server_name=server.name,
+            )
+            for t in tools
+        ]
+
+    async def call_tool(self, server: McpServerConfig, name: str, arguments: dict[str, Any]) -> Any:
+        async with self._lock:
+            proc = await self._ensure(server)
+            result = await self._request(server.name, proc, "tools/call", {"name": name, "arguments": arguments})
+        content = (result or {}).get("content") or []
+        texts = [c.get("text", "") for c in content if isinstance(c, dict)]
+        return "\n".join(texts) if texts else result
+
+    async def close(self) -> None:
+        for proc in list(self._procs.values()):
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    proc.kill()
+        self._procs.clear()
 
 
 class InMemoryMcpClient:

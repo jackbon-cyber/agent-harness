@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .agent-harness-data/
+.verify-data/
+.e2e-data/
 .env
 *.log

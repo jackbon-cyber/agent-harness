@@ -37,8 +37,10 @@ const log=t=>{$('log').textContent+=t+'\n';$('log').scrollTop=1e9};
 function headers(){const t=$('token').value.trim();return t?{'Content-Type':'application/json',Authorization:'Bearer '+t}:{'Content-Type':'application/json'}}
 async function health(){try{const r=await fetch('/health');const d=await r.json();$('health').textContent=d.status+' · '+(d.llm_enabled?d.model:'FakeModel(本地)')+' · 工具 '+(d.tools||[]).length}catch(e){$('health').textContent='离线'}}
 let es=null;
-function subscribe(){if(es)es.close();const t=$('token').value.trim();es=new EventSource('/v1/sessions/'+encodeURIComponent($('sid').value)+'/events'+(t?'?':''));
-es.onmessage=e=>log('[SSE] '+e.data);es.onerror=()=>log('[SSE] 连接中断（服务端无事件时正常心跳切换）')}
+function subscribe(){if(es)es.close();const t=$('token').value.trim();const qs=t?'?token='+encodeURIComponent(t):'';
+es=new EventSource('/v1/sessions/'+encodeURIComponent($('sid').value)+'/events'+qs);
+es.onmessage=e=>{log('[SSE] '+e.data);try{const d=JSON.parse(e.data);if(d.type==='approval_requested'){log('⚠ 待审批: '+d.tool+' call_id='+d.call_id+' 参数='+JSON.stringify(d.arguments));const ok=confirm('批准执行 '+d.tool+'？');fetch('/v1/approvals/'+d.call_id+'/decide',{method:'POST',headers:headers(),body:JSON.stringify({call_id:d.call_id,approved:ok,reason:ok?'前端批准':'前端拒绝'})}).then(r=>r.json()).then(x=>log('[审批] '+JSON.stringify(x)))}}catch(_){}};
+es.onerror=()=>log('[SSE] 连接中断（服务端无事件时正常心跳切换）')}
 $('send').onclick=async()=>{subscribe();log('--- 发送 ---');
  const body={id:'req_'+Date.now(),method:'prompt',params:{sessionId:$('sid').value,message:$('msg').value,systemPrompt:$('sys').value}};
  try{const r=await fetch('/v1/rpc',{method:'POST',headers:headers(),body:JSON.stringify(body)});log(JSON.stringify(await r.json(),null,2))}catch(e){log('请求失败: '+e)}};

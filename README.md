@@ -31,10 +31,10 @@ pip install -e ".[deepagents]"
 python -m agent_harness.server
 # 浏览器打开 http://127.0.0.1:8090/
 
-# 真实模型（千问示例，兼容 OpenAI 接口可换任意端点）：
+# 真实模型（默认 qwen-flash-2025-07-28：经真实探针为三候选最低延时/Token）：
 $env:LLM_API_KEY="sk-..."
-$env:LLM_MODEL="qwen-plus"
-$env:LLM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
+$env:LLM_MODEL="qwen-flash-2025-07-28"
+$env:LLM_BASE_URL="https://llm-xcr64b2x1zj64tsg.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 $env:AGENT_HARNESS_API_TOKEN="change-me"   # 生产必填 Bearer
 python -m agent_harness.server
 ```
@@ -73,13 +73,18 @@ asyncio.run(main())
 
 | 入口 | 说明 |
 |---|---|
-| `GET /health` | 状态、模型、工具列表、后端可用性（诚实披露） |
+| `GET /health` | 状态、模型、工具列表、后端可用性、待审批数（诚实披露） |
 | `POST /v1/rpc` | `{id, method, params}`；`method=prompt/cancel/health` |
-| `GET /v1/sessions/{id}/events` | SSE 实时事件流（turn/tool_call/tool_result） |
+| `GET /v1/sessions/{id}/events` | SSE 实时事件流（turn/tool_call/tool_result/approval）；令牌走 `?token=` |
 | `GET /v1/sessions` | 会话列表 |
-| `GET /` | 前端单页控制台 |
+| `GET /metrics` | Prometheus 文本指标（Turn/模型/工具/Token） |
+| `GET /v1/metrics` | JSON 指标快照 |
+| `GET /v1/audit` | 工具审计记录（最近 N 条） |
+| `GET /v1/approvals` | 待审批列表 |
+| `POST /v1/approvals/{call_id}/decide` | 审批决策（先落盘审计再放行，超时 fail-closed） |
+| `GET /` | 前端单页控制台（SSE 审批确认弹窗） |
 
-鉴权：`AGENT_HARNESS_API_TOKEN` 非空时 `/v1/*` 要求 `Authorization: Bearer <token>`。
+鉴权：`AGENT_HARNESS_API_TOKEN` 非空时 `/v1/*` 与 `/metrics` 要求 `Authorization: Bearer <token>`（常量时间比较）；IP 限流、请求体上限、消息长度上限均已启用。
 
 ## 图书系统复用
 
@@ -90,20 +95,22 @@ asyncio.run(main())
 ```bash
 python -m pytest tests -q
 python scripts/probe_deepagents.py
+python scripts/verify_real_llm.py   # 需 LLM_API_KEY/LLM_BASE_URL 环境变量，密钥不落盘
 ```
 
-- 单元 + TestClient 端到端：23 项通过（Loop 收敛/强制收尾、治理校验/审批/超时、会话恢复、压缩配对、SubAgent、MCP 适配、RPC/前端）。
+- 单元 + 端到端：37 项通过（Loop、治理校验/审批拒绝/超时/fail-closed、会话恢复、压缩快照落盘重启恢复、SubAgent、MCP 真实 stdio 子进程、鉴权 401/限流 429/体积上限、指标与审计端点）。
+- 真实 LLM（`qwen-flash-2025-07-28`）：9 项检查全过 — 健康披露、鉴权 401、真实工具回合（时间文本）、多轮记忆召回（小明）、Token 计量、审计、会话落盘、SSE 首帧、JSONL 事件齐全。证据：`docs/evidence/real-llm-e2e.json`（无密钥）。详见 `docs/PRODUCTION_STATUS.md`。
 - deepagents 探针：`create_deep_agent`（0.7.58）真实创建成功，返回 `CompiledStateGraph`（含 `ainvoke`/`astream`）。
-- 真实 HTTP：uvicorn 启动后 `/health` 与 `/v1/rpc` 已验证（见提交记录）。
-- 真实 LLM：需注入 `LLM_API_KEY` 后验证千问等端点；无密钥时明确报错/本地 Fake，不声称真实推理通过。
 
-## 已知限制（诚实披露）
+## 已知限制（诚实披露，详见 docs/PRODUCTION_STATUS.md U1–U4）
 
-- `SessionStore` 为单机 JSONL 文件存储：多副本部署须替换为 DB/Redis 同接口实现。
+- `SessionStore` 为单机 JSONL（flush+fsync）文件存储：多副本部署须替换为 DB/Redis 同接口实现，`uvicorn workers=1` 边界不变。
 - `api_token` 为静态 Bearer：多用户生产须接 SSO/OAuth 替换 `server.require_auth`。
-- MCP 传输层（stdio/HTTP 客户端）由接入方实现 `McpClient` 协议；底座负责发现→适配→注册与治理。
+- 自研 Metrics 无直方图桶：仅 avg/p95/max 与计数（样本上限 1000），生产监控可外置聚合。
+- MCP 已有真实 stdio 传输（`StdioMcpClient`）；HTTP 传输由接入方按 `McpClient` 协议实现。
 - deepagents 适配只透传已验证参数（`model/tools/system_prompt/subagents`），其余参数以安装版本文档为准。
+- 内置笔记为进程内存演示存储，真实业务须接数据库。
 
 ## 规格驱动
 
-`openspec/changes/build-agent-harness/`（proposal/design/tasks/specs）+ `GLOSSARY.md` + `docs/adr/`。后续变更按 spec-driven-flow-pro 模式 A 推进。
+`openspec/changes/build-agent-harness/` + `openspec/changes/harden-production/`（proposal/design/tasks/specs）+ `GLOSSARY.md` + `docs/adr/`。执行按 spec-driven-flow-pro 模式 A：01 澄清→03 规格→04 校验/拆卡→05/06 实现+TDD→08 双线审查→09 核验归档→10 交接。

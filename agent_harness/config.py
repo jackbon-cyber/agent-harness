@@ -10,7 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_MODEL = "qwen-plus"
+# 默认低成本模型：经真实探针验证（MaaS 端点 qwen-flash 简单 666ms/工具 560ms/231 tokens 为三候选最低）
+DEFAULT_MODEL = "qwen-flash-2025-07-28"
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_ROUNDS = 8
@@ -18,6 +19,10 @@ DEFAULT_COMPACTION_TRIGGER_TOKENS = 8000
 DEFAULT_COMPACTION_KEEP_TOKENS = 2000
 DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120.0
+DEFAULT_MODEL_MAX_RETRIES = 2
+DEFAULT_RATE_LIMIT_PER_MINUTE = 60
+DEFAULT_MAX_MESSAGE_CHARS = 20000
+DEFAULT_LOG_LEVEL = "INFO"
 CHARS_PER_TOKEN_ESTIMATE = 4
 
 
@@ -34,6 +39,10 @@ class Settings:
     compaction_keep_tokens: int = DEFAULT_COMPACTION_KEEP_TOKENS
     tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS
     approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    model_max_retries: int = DEFAULT_MODEL_MAX_RETRIES
+    rate_limit_per_minute: int = DEFAULT_RATE_LIMIT_PER_MINUTE
+    max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS
+    log_level: str = DEFAULT_LOG_LEVEL
     api_token: str = ""  # 为空表示本地开发免鉴权（生产必须设置，见 README）
     data_dir: Path = field(default_factory=lambda: Path(".agent-harness-data"))
     host: str = "0.0.0.0"
@@ -63,6 +72,10 @@ class Settings:
             approval_timeout_seconds=float(
                 os.getenv("AGENT_APPROVAL_TIMEOUT_SECONDS", DEFAULT_APPROVAL_TIMEOUT_SECONDS)
             ),
+            model_max_retries=int(os.getenv("AGENT_MODEL_MAX_RETRIES", DEFAULT_MODEL_MAX_RETRIES)),
+            rate_limit_per_minute=int(os.getenv("AGENT_RATE_LIMIT_PER_MINUTE", DEFAULT_RATE_LIMIT_PER_MINUTE)),
+            max_message_chars=int(os.getenv("AGENT_MAX_MESSAGE_CHARS", DEFAULT_MAX_MESSAGE_CHARS)),
+            log_level=os.getenv("AGENT_LOG_LEVEL", DEFAULT_LOG_LEVEL),
             api_token=os.getenv("AGENT_HARNESS_API_TOKEN", ""),
             data_dir=Path(os.getenv("AGENT_HARNESS_DATA_DIR", ".agent-harness-data")),
             host=os.getenv("AGENT_HARNESS_HOST", "0.0.0.0"),

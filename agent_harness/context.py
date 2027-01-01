@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from agent_harness.messages import Message, estimate_tokens, validate_pairing
@@ -39,6 +40,17 @@ def _split_groups(messages: list[Message]) -> list[list[Message]]:
     return groups
 
 
+@dataclass
+class CompactionOutcome:
+    """压缩结果：messages 为压缩后上下文；summary 非空时调用方必须落盘快照事件。"""
+
+    messages: list[Message]
+    compacted: bool
+    summary: str = ""
+    kept: list[Message] | None = None
+    dropped_count: int = 0
+
+
 class Compactor:
     """上下文压缩器：超阈值时保留 System + 最近达标的完整配对组，其余交摘要模型。"""
 
@@ -48,8 +60,13 @@ class Compactor:
         self._summarize = summarizer
 
     async def compact_if_needed(self, messages: list[Message]) -> tuple[list[Message], bool]:
+        outcome = await self.compact_detailed(messages)
+        return outcome.messages, outcome.compacted
+
+    async def compact_detailed(self, messages: list[Message]) -> CompactionOutcome:
+        """详细压缩：返回摘要文本与保留消息，供调用方落盘快照（见 session 事件恢复）。"""
         if estimate_tokens(messages) < self._trigger:
-            return messages, False
+            return CompactionOutcome(messages=list(messages), compacted=False)
         system = [m for m in messages if m.role == "system"]
         rest = [m for m in messages if m.role != "system"]
         groups = _split_groups(rest)
@@ -66,15 +83,19 @@ class Compactor:
         if not summarized:
             # 全部在预算内却仍超触发值（单组过大）：不强行拆组，直接交摘要最近组之前的部分
             logger.warning("压缩边界无法对齐：仅一组已超预算，保留原文不摘要")
-            return messages, False
+            return CompactionOutcome(messages=list(messages), compacted=False)
         flat_old = [m for g in summarized for m in g]
         unpaired_before = validate_pairing(flat_old)
         if unpaired_before:
             logger.warning("待摘要段含未配对工具调用 %s，仍进行摘要但保留配对组完整性", unpaired_before)
         summary_text = await self._summarize(flat_old)
         summary_message = Message(role="user", content=SUMMARY_PREFIX + summary_text)
-        result = system + [summary_message] + [m for g in kept_groups for m in g]
-        return result, True
+        kept = [m for g in kept_groups for m in g]
+        result = system + [summary_message] + kept
+        return CompactionOutcome(
+            messages=result, compacted=True, summary=summary_text,
+            kept=[summary_message] + kept, dropped_count=len(flat_old),
+        )
 
 
 def make_model_summarizer(model_complete: Callable[[list[Message]], Awaitable[str]]) -> Summarizer:

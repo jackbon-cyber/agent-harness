@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -86,8 +87,11 @@ class SessionStore:
         return event
 
     def _append_line(self, session_id: str, line: str) -> None:
+        # flush+fsync：进程崩溃/断电后已确认事件不丢失（记忆落盘可靠性要求）
         with self._path(session_id).open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     async def read_events(self, session_id: str) -> list[Event]:
         path = self._path(session_id)
@@ -117,7 +121,16 @@ def events_to_messages(events: list[Event]) -> tuple[list[Message], bool]:
     - 若最后一个 Turn 未收尾且工具调用未配对，丢弃该 Turn 的残缺部分，
       并返回 incomplete=True 由调用方决定是否向用户提示。
     """
+    # 压缩快照优先：以最后一个 compaction 事件的 snapshot 为基线，只续接其后的事件。
+    # 快照在 Turn 完成时落盘（含本轮已配对的 assistant/tool 消息），故重启不丢摘要也不丢本轮产出。
+    snapshot_idx = -1
     messages: list[Message] = []
+    for idx, event in enumerate(events):
+        if event.type == EVENT_COMPACTION and event.data.get("snapshot"):
+            snapshot_idx = idx
+            messages = [Message.from_dict(item) for item in event.data["snapshot"]]
+    if snapshot_idx >= 0:
+        events = events[snapshot_idx + 1:]
     turn_start_index = 0
     incomplete = False
     # 先切分 Turn：以 turn_started 为界，turn_completed/cancelled 为收尾
