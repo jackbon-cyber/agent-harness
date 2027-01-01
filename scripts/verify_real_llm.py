@@ -12,7 +12,6 @@
 import json
 import os
 import subprocess
-import sys
 import time
 import urllib.request
 
@@ -51,11 +50,11 @@ def main():
         healthy = False
         for _ in range(60):
             try:
-                s, b = call("GET", "/health")
+                s, _b = call("GET", "/health")
                 if s == 200:
                     healthy = True
                     break
-            except Exception:
+            except (OSError, urllib.error.URLError):
                 time.sleep(0.5)
         assert healthy, "服务未就绪"
         _, health = call("GET", "/health")
@@ -71,14 +70,14 @@ def main():
             evidence["checks"]["auth_401"] = e.code == 401
 
         sid = "verify-real-1"
-        s1, r1 = rpc("prompt", {"sessionId": sid,
+        _s1, r1 = rpc("prompt", {"sessionId": sid,
                                 "message": "现在几点？必须调用 get_current_time 工具获取当前时间，然后用一句话回答，不要臆造时间。"}, token)
         evidence["turn_tool"] = r1
         t1 = r1.get("result") or {}
         evidence["checks"]["tool_call_real"] = bool(t1.get("tool_calls_made", 0) >= 1 and t1.get("text"))
 
-        s2, r2 = rpc("prompt", {"sessionId": sid, "message": "我叫小明，请记住我的名字。"}, token)
-        s3, r3 = rpc("prompt", {"sessionId": sid, "message": "我叫什么？只回答名字。"}, token)
+        _s2, r2 = rpc("prompt", {"sessionId": sid, "message": "我叫小明，请记住我的名字。"}, token)
+        _s3, r3 = rpc("prompt", {"sessionId": sid, "message": "我叫什么？只回答名字。"}, token)
         evidence["turn_memory_set"] = r2
         evidence["turn_memory_ask"] = r3
         evidence["checks"]["memory_recall"] = "小明" in ((r3.get("result") or {}).get("text") or "")
@@ -104,7 +103,8 @@ def main():
 
         # 落盘事件文件
         fpath = os.path.join(ROOT, ".verify-data", f"{sid}.jsonl")
-        lines = [json.loads(x) for x in open(fpath, encoding="utf-8") if x.strip()]
+        with open(fpath, encoding="utf-8") as fh:
+            lines = [json.loads(x) for x in fh if x.strip()]
         evidence["event_types"] = [x["type"] for x in lines]
         evidence["checks"]["disk_events"] = all(t in evidence["event_types"] for t in
                                                 ["turn_started", "user_message", "assistant_message", "tool_result", "turn_completed"])

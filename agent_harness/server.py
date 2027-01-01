@@ -19,7 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 
 from agent_harness.approvals import ApprovalManagerGate
 from agent_harness.builtin_tools import builtin_plugin
@@ -28,7 +33,13 @@ from agent_harness.deepagents_adapter import available_backends
 from agent_harness.errors import HarnessError
 from agent_harness.model import FakeModel, OpenAICompatibleModel
 from agent_harness.observability import configure_logging
-from agent_harness.protocol import ApprovalDecision, CancelParams, JsonRpcRequest, PromptParams, PromptResult
+from agent_harness.protocol import (
+    ApprovalDecision,
+    CancelParams,
+    JsonRpcRequest,
+    PromptParams,
+    PromptResult,
+)
 from agent_harness.runtime import HarnessFacade
 from agent_harness.session import (
     EVENT_APPROVAL_DECIDED,
@@ -247,7 +258,7 @@ def build_app(settings: Settings | None = None, *, model: Any = None) -> FastAPI
                     try:
                         payload = await asyncio.wait_for(q.get(), timeout=15)
                         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         yield ": keep-alive\n\n"
             finally:
                 lst = subscribers.get(session_id, [])

@@ -13,13 +13,25 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from agent_harness.config import Settings
 from agent_harness.context import Compactor, build_summary_messages
-from agent_harness.errors import HarnessError, ModelError, PermissionDeniedError, ToolError
-from agent_harness.messages import ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL, Message, validate_pairing
+from agent_harness.errors import (
+    HarnessError,
+    ModelError,
+    PermissionDeniedError,
+    ToolError,
+)
+from agent_harness.messages import (
+    ROLE_ASSISTANT,
+    ROLE_SYSTEM,
+    ROLE_TOOL,
+    Message,
+    validate_pairing,
+)
 from agent_harness.model import ModelClient
 from agent_harness.observability import Metrics, trace_id_ctx
 from agent_harness.session import (
@@ -225,9 +237,7 @@ class AgentRuntime:
             for call, outcome in zip(response.tool_calls, outcomes):
                 if isinstance(outcome, PermissionDeniedError):
                     return TurnResult(run_id, session_id, f"工具调用被拒绝：{outcome}", rounds, tool_calls_made, False, error=str(outcome))
-                if isinstance(outcome, ToolError):
-                    content = f"工具错误（可重试）: {outcome}"
-                elif isinstance(outcome, BaseException):
+                if isinstance(outcome, BaseException):
                     content = f"工具错误（可重试）: {outcome}"
                 else:
                     content = _stringify(outcome)

@@ -5,11 +5,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from agent_harness.config import Settings  # noqa: E402
-from agent_harness.model import FakeModel  # noqa: E402
-from agent_harness.runtime import HarnessFacade  # noqa: E402
-from agent_harness.server import build_app, build_registry  # noqa: E402
-from agent_harness.session import SessionStore  # noqa: E402
+from agent_harness.config import Settings
+from agent_harness.model import FakeModel
+from agent_harness.runtime import HarnessFacade
+from agent_harness.server import build_app, build_registry
+from agent_harness.session import SessionStore
 
 
 @pytest.fixture()

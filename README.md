@@ -111,6 +111,18 @@ python scripts/verify_real_llm.py   # 需 LLM_API_KEY/LLM_BASE_URL 环境变量�
 - deepagents 适配只透传已验证参数（`model/tools/system_prompt/subagents`），其余参数以安装版本文档为准。
 - 内置笔记为进程内存演示存储，真实业务须接数据库。
 
+## 文档索引（底座交付套件）
+
+| 文档 | 用途 |
+|---|---|
+| [用户操作手册](docs/USER_MANUAL.md) | Web 控制台与 API 的日常使用：对话、会话、审批、审计/指标、FAQ |
+| [接入手册](docs/INTEGRATION_GUIDE.md) | 后续 Python 多 Agent 项目如何基于本底座开发：三种接入方式、业务插件写法、多 Agent 编排、存储替换与扩容 |
+| [架构设计文档](docs/ARCHITECTURE.md) | 七层架构与代码映射、请求时序、恢复语义、工具治理与安全边界、扩展点 |
+| [部署手册](docs/DEPLOYMENT.md) | 本地直跑 / Docker Compose / 纯 Docker / Kubernetes 四种部署方式，含 TLS、备份与生产检查清单 |
+| [K8s 部署指南](docs/K8S_DEPLOYMENT.md) | `deploy/k8s/` 清单说明：单副本约束、密钥准备、升级回滚与故障排查 |
+| [评估报告](docs/EVALUATION.md) | 代码规范与生产能力评估、缺口清单（U1–U4/E1–E5）及优先级 |
+| [生产就绪状态](docs/PRODUCTION_STATUS.md) | 已验证能力与单机约束的诚实披露（与评估报告同源） |
+
 ## 规格驱动
 
 `openspec/changes/build-agent-harness/` + `openspec/changes/harden-production/`（proposal/design/tasks/specs）+ `GLOSSARY.md` + `docs/adr/`。执行按 spec-driven-flow-pro 模式 A：01 澄清→03 规格→04 校验/拆卡→05/06 实现+TDD→08 双线审查→09 核验归档→10 交接。

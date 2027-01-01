@@ -1,0 +1,29 @@
+# 需要 Ingress 控制器（如 nginx-ingress）与 TLS 证书签发（如 cert-manager）时启用。
+# SSE 长连接：请在 Ingress 注解中关闭缓冲并放大超时（示例为 nginx-ingress）。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-harness
+  labels:
+    app: agent-harness
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - harness.example.com
+      secretName: agent-harness-tls
+  rules:
+    - host: harness.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: agent-harness
+                port:
+                  number: 8090

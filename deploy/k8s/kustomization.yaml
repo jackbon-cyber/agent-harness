@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agent-harness
+resources:
+  - configmap.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  # ingress.yaml 默认注释启用：先准备域名与证书后取消下行注释
+  # - ingress.yaml
+  # secret.yaml 须由 secret.example.yaml 复制填好真实密钥后生成（已由 .gitignore 排除提交）
+images:
+  - name: agent-harness
+    newTag: "0.1.0"

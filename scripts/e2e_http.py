@@ -3,7 +3,6 @@
 import json
 import os
 import subprocess
-import sys
 import time
 import urllib.request
 
@@ -36,7 +35,7 @@ def main():
                     print("HEALTH", b)
                     ok = True
                     break
-            except Exception:
+            except (OSError, urllib.error.URLError):
                 time.sleep(0.5)
         assert ok, "server did not become healthy"
         s, b = req("POST", "/v1/rpc", {"id": "e1", "method": "prompt",

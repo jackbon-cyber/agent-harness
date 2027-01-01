@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-harness
+  labels:
+    app: agent-harness
+spec:
+  # 单机刚性约束：会话存储为本地 JSONL（进程内锁），多副本会脑裂。
+  # 扩容前必须先按 docs/INTEGRATION_GUIDE.md 第 5 节替换 SessionStore 为 DB/Redis 同接口实现。
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: agent-harness
+  template:
+    metadata:
+      labels:
+        app: agent-harness
+    spec:
+      containers:
+        - name: agent-harness
+          image: agent-harness:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8090
+          envFrom:
+            - configMapRef:
+                name: agent-harness-config
+            - secretRef:
+                name: agent-harness-secret
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8090
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data/sessions
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: agent-harness-data

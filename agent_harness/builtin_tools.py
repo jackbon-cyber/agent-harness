@@ -7,7 +7,7 @@ delete_note 标记 APPROVAL_REQUIRED：验证审批闭环（拒绝则不执行�
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from agent_harness.tools import APPROVAL_REQUIRED, Plugin, ToolSpec
 
@@ -21,7 +21,7 @@ _notes: dict[str, str] = {}
 
 async def get_current_time() -> str:
     """返回当前 UTC ISO 时间（只读、无副作用，auto 审批）。"""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 async def sleep_seconds(seconds: float = 0.1) -> str:

@@ -12,15 +12,21 @@ import pytest
 from agent_harness.builtin_tools import builtin_plugin
 from agent_harness.context import Compactor
 from agent_harness.errors import (
+    ModelError,
     PermissionDeniedError,
     ToolError,
     ToolValidationError,
 )
-from agent_harness.mcp import InMemoryMcpClient, McpServerConfig, McpToolDescriptor, register_mcp_servers
+from agent_harness.mcp import (
+    InMemoryMcpClient,
+    McpServerConfig,
+    McpToolDescriptor,
+    register_mcp_servers,
+)
 from agent_harness.messages import Message, ToolCall, estimate_tokens, validate_pairing
 from agent_harness.model import FakeModel, ModelResponse
-from agent_harness.session import SessionStore, events_to_messages
-from agent_harness.subagents import SubAgent, SubAgentSpec, SubAgentToolFactory
+from agent_harness.session import events_to_messages
+from agent_harness.subagents import SubAgent, SubAgentSpec
 from agent_harness.tools import (
     APPROVAL_REQUIRED,
     DenyAllApprovalGate,
@@ -39,7 +45,7 @@ async def test_stream_yields_text_and_respects_cancel(fake_model):
     assert "".join(out) == "收到"
     ev = asyncio.Event()
     ev.set()
-    with pytest.raises(Exception):
+    with pytest.raises(ModelError):
         await fake_model.complete([Message(role="user", content="x")], cancel_event=ev)
 
 
@@ -160,7 +166,6 @@ async def test_loop_max_rounds_forces_stop(settings, registry, store, fake_model
 async def test_session_recovers_and_drops_unpaired(store):
     from agent_harness.session import (
         EVENT_ASSISTANT_MESSAGE,
-        EVENT_TOOL_RESULT,
         EVENT_TURN_STARTED,
         EVENT_USER_MESSAGE,
         Event,

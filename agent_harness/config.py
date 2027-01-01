@@ -54,7 +54,7 @@ class Settings:
         return bool(self.llm_api_key.strip())
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         """从环境变量构造配置（容器部署注入 AGENT_HARNESS_* / LLM_*）。"""
         return cls(
             llm_base_url=os.getenv("LLM_BASE_URL", DEFAULT_BASE_URL),

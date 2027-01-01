@@ -52,7 +52,7 @@ class Event:
         return {"id": self.event_id, "ts": self.ts, "type": self.type, "data": self.data}
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "Event":
+    def from_dict(cls, raw: dict[str, Any]) -> Event:
         return cls(
             event_id=raw.get("id") or new_id("evt_"),
             ts=float(raw.get("ts") or time.time()),

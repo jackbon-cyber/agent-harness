@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from agent_harness.messages import ToolCall
 from agent_harness.tools import ToolContext, ToolSpec
@@ -74,7 +75,7 @@ class ApprovalManagerGate:
         })
         try:
             approved = await asyncio.wait_for(future, timeout=self._timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("approval timeout call_id=%s tool=%s -> deny (fail-closed)", call.call_id, spec.name)
             approved = False
             await self._notify({"type": "approval_decided", "call_id": call.call_id, "approved": False,

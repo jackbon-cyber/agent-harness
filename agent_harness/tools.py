@@ -12,10 +12,16 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any, Protocol
 
-from agent_harness.errors import PermissionDeniedError, ToolError, ToolNotFoundError, ToolValidationError
+from agent_harness.errors import (
+    PermissionDeniedError,
+    ToolError,
+    ToolNotFoundError,
+    ToolValidationError,
+)
 from agent_harness.messages import ToolCall
 
 logger = logging.getLogger("agent_harness.tools")
@@ -97,7 +103,7 @@ class PipelineStep(Protocol):
 class LookupStep:
     """步骤1：工具名称检查（未注册 → ToolNotFoundError，可恢复反馈模型）。"""
 
-    def __init__(self, registry: "ToolRegistry"):
+    def __init__(self, registry: ToolRegistry):
         self._registry = registry
 
     async def run(self, ctx: PipelineContext, nxt: Callable[[PipelineContext], Awaitable[None]]) -> None:
@@ -144,7 +150,7 @@ class TimeoutExecuteStep:
         timeout = ctx.spec.timeout_seconds or self._default_timeout
         try:
             ctx.result = await asyncio.wait_for(ctx.spec.func(**ctx.arguments), timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise ToolError(f"工具 {ctx.call.name} 执行超时（>{timeout}s）") from exc
         except ToolError:
             raise
@@ -202,9 +208,8 @@ def validate_arguments(tool_name: str, schema: dict[str, Any], arguments: dict[s
             raise ToolValidationError(f"工具 {tool_name} 参数 {key} 超过最大长度 {max_len}: {len(value)}")
         for bound_key, cmp_fn in (("minimum", lambda a, b: a < b), ("maximum", lambda a, b: a > b)):
             bound = spec.get(bound_key)
-            if bound is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
-                if cmp_fn(value, bound):
-                    raise ToolValidationError(f"工具 {tool_name} 参数 {key} 越界 {bound_key}={bound}: {value}")
+            if bound is not None and isinstance(value, (int, float)) and not isinstance(value, bool) and cmp_fn(value, bound):
+                raise ToolValidationError(f"工具 {tool_name} 参数 {key} 越界 {bound_key}={bound}: {value}")
         max_items = spec.get("maxItems")
         if max_items is not None and isinstance(value, list) and len(value) > int(max_items):
             raise ToolValidationError(f"工具 {tool_name} 参数 {key} 超过最大条目 {max_items}: {len(value)}")

@@ -65,7 +65,7 @@ class Message:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Message":
+    def from_dict(cls, data: dict[str, Any]) -> Message:
         """从事件日志/外部协议还原消息（会话恢复路径）。"""
         calls = []
         for raw in data.get("tool_calls") or []:

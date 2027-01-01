@@ -196,7 +196,7 @@ class StdioMcpClient:
                 proc.terminate()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=3)
-                except (asyncio.TimeoutError, ProcessLookupError):
+                except (TimeoutError, ProcessLookupError):
                     proc.kill()
         self._procs.clear()
 

@@ -2,8 +2,11 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 .agent-harness-data/
 .verify-data/
 .e2e-data/
 .env
 *.log
+deploy/k8s/secret.yaml
+.gh_token_tmp

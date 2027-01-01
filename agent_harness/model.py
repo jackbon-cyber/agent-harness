@@ -11,8 +11,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, Protocol
 
 from agent_harness.errors import ModelError
 from agent_harness.messages import Message, ToolCall
@@ -115,7 +116,6 @@ class OpenAICompatibleModel:
 
         if cancel_event is not None and cancel_event.is_set():
             raise ModelError("请求已被取消")
-        last_exc: Exception | None = None
         response = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -127,9 +127,8 @@ class OpenAICompatibleModel:
                     )
                 if response.status_code not in (429, 500, 502, 503, 504) or attempt >= self._max_retries:
                     break
-                last_exc = ModelError(f"模型返回 HTTP {response.status_code}: {response.text[:300]}")
+                # 可重试状态码，循环结束后统一处理最终响应
             except (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError) as exc:
-                last_exc = exc
                 if attempt >= self._max_retries:
                     raise ModelError(f"模型请求失败（重试{self._max_retries}次后）: {exc}") from exc
             except httpx.HTTPError as exc:
@@ -160,32 +159,31 @@ class OpenAICompatibleModel:
 
         buffer = ""
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                async with client.stream(
-                    "POST",
-                    f"{self._base_url}{CHAT_COMPLETIONS_PATH}",
-                    headers=self._headers(),
-                    json=self._payload(messages, tools, stream=True),
-                ) as response:
-                    if response.status_code >= 400:
-                        body = await response.aread()
-                        raise ModelError(f"模型返回 HTTP {response.status_code}: {body[:300]!r}")
-                    async for chunk in response.aiter_text():
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise ModelError("请求已被取消")
-                        buffer += chunk
-                        # SSE 以换行分事件；网络分片可能在事件中间断开，必须缓冲到完整行再解析
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-                            if not line.startswith("data:"):
-                                continue
-                            payload = line[len("data:"):].strip()
-                            if payload == "[DONE]":
-                                return
-                            text = _extract_stream_text(payload)
-                            if text:
-                                yield text
+            async with httpx.AsyncClient(timeout=self._timeout) as client, client.stream(
+                "POST",
+                f"{self._base_url}{CHAT_COMPLETIONS_PATH}",
+                headers=self._headers(),
+                json=self._payload(messages, tools, stream=True),
+            ) as response:
+                if response.status_code >= 400:
+                    body = await response.aread()
+                    raise ModelError(f"模型返回 HTTP {response.status_code}: {body[:300]!r}")
+                async for chunk in response.aiter_text():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ModelError("请求已被取消")
+                    buffer += chunk
+                    # SSE 以换行分事件；网络分片可能在事件中间断开，必须缓冲到完整行再解析
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[len("data:"):].strip()
+                        if payload == "[DONE]":
+                            return
+                        text = _extract_stream_text(payload)
+                        if text:
+                            yield text
         except ModelError:
             raise
         except httpx.HTTPError as exc:

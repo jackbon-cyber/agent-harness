@@ -14,7 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_harness.approvals import ApprovalManagerGate
-from agent_harness.builtin_tools import DELETE_NOTE_TOOL, builtin_plugin, note_exists, reset_notes
+from agent_harness.builtin_tools import (
+    DELETE_NOTE_TOOL,
+    note_exists,
+    reset_notes,
+)
 from agent_harness.config import Settings
 from agent_harness.context import Compactor
 from agent_harness.errors import ToolValidationError
@@ -32,7 +36,11 @@ from agent_harness.session import (
     SessionStore,
     events_to_messages,
 )
-from agent_harness.tools import APPROVAL_REQUIRED, PluginContainer, ToolRegistry, ToolSpec, validate_arguments
+from agent_harness.tools import (
+    APPROVAL_REQUIRED,
+    ToolRegistry,
+    validate_arguments,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -267,5 +275,5 @@ async def test_stdio_mcp_real_roundtrip():
 
 async def test_delete_note_spec_requires_approval():
     from agent_harness.builtin_tools import builtin_plugin as bp
-    spec = [t for t in bp().tools if t.name == DELETE_NOTE_TOOL][0]
+    spec = next(t for t in bp().tools if t.name == DELETE_NOTE_TOOL)
     assert spec.approval == APPROVAL_REQUIRED
