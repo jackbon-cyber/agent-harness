@@ -1,0 +1,71 @@
+{
+  "checks": {
+    "approval_cross_replica": true,
+    "both_redis_backend": true,
+    "quota_shared": true,
+    "owner_cross_replica_403": true,
+    "owner_visible_filter": true
+  },
+  "docker_run": "d09c0dcd587393abd637397ba87705529eafc27ad0cc3b58bb09f48e52f5ab7b",
+  "gate_raw": "{\"pending_seen_by_b\": 1, \"call_id\": \"rc1\", \"decided\": true, \"approve_result\": true}",
+  "gate": {
+    "pending_seen_by_b": 1,
+    "call_id": "rc1",
+    "decided": true,
+    "approve_result": true
+  },
+  "health_a": {
+    "status": "ok",
+    "llm_enabled": false,
+    "model": "fake-local",
+    "tools": [
+      "create_note",
+      "delete_note",
+      "get_current_time",
+      "sleep_seconds"
+    ],
+    "backends": {
+      "builtin_loop": true,
+      "deepagents": true
+    },
+    "auth_required": true,
+    "auth_mode": "apikey",
+    "store_backend": "redis",
+    "rag_enabled": false,
+    "otel_enabled": false,
+    "tls_enabled": false,
+    "pending_approvals": 0
+  },
+  "health_b": {
+    "status": "ok",
+    "llm_enabled": false,
+    "model": "fake-local",
+    "tools": [
+      "create_note",
+      "delete_note",
+      "get_current_time",
+      "sleep_seconds"
+    ],
+    "backends": {
+      "builtin_loop": true,
+      "deepagents": true
+    },
+    "auth_required": true,
+    "auth_mode": "apikey",
+    "store_backend": "redis",
+    "rag_enabled": false,
+    "otel_enabled": false,
+    "tls_enabled": false,
+    "pending_approvals": 0
+  },
+  "quota_codes": [
+    200,
+    200,
+    429
+  ],
+  "owner_codes": [
+    200,
+    403
+  ],
+  "all_passed": true
+}

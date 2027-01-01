@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-harness"
-version = "0.2.0"
+version = "0.3.0"
 description = "生产级通用 Agent Harness 底座：模型交互 / 执行控制 / 上下文 / 状态 / 工具治理 / 扩展接入 / 协作七层"
 readme = "README.md"
 requires-python = ">=3.11"

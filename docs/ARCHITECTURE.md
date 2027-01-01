@@ -67,9 +67,9 @@ Client ──POST /v1/rpc {method:prompt}──▶ server.require_auth ──▶
 
 当前为**单机单实例**模型（详见 `docs/PRODUCTION_STATUS.md` U1–U4、`docs/K8S_DEPLOYMENT.md`）：
 
-- `SessionStore` = 本地 JSONL 文件 + 每会话进程内锁 → 多副本会脑裂，K8s 默认 `replicas: 1` + PVC(RWO)。
-- 限流计数、审计、指标、待审批表均为进程内状态 → 同样禁止多副本无共享改造。
-- 扩容路径：SessionStore 换 Redis/PostgreSQL 同接口实现 + 限流换 Redis + 审批表入 DB，即可横向扩容；接口契约不变。
+- 默认 JSONL 为单机路径（每会话进程内锁）；`AGENT_REDIS_URL` 非空时会话（`RedisSessionStore`）、审批 pending（Redis Hash+决策键+Pub/Sub）、限流/配额（Redis ZSET 真滑窗）、会话归属（Redis SET NX）四类状态跨副本共享，已由真实 Redis 双进程验证（`scripts/verify_distributed_real.py`）。
+- 仍为进程内：工具审计环形缓冲、SSE 订阅表、运行中 Turn 的 cancel 事件（指标计数按副本抓取，Prometheus 正常模型）。多副本下审计按副本查询、SSE 与 Turn 同副本（或网关粘性路由）；
+- K8s 默认 `replicas: 1` 是未预置 Redis 的保守默认；ConfigMap 注入 `AGENT_REDIS_URL` 后可调大 replicas。
 
 ## 7. 架构决策记录（ADR）
 

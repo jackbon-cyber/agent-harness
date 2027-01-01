@@ -11,10 +11,11 @@ import hashlib
 import json
 import secrets
 import time
+import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 ROLE_ADMIN = "admin"
 ROLE_USER = "user"
@@ -184,6 +185,94 @@ class UserQuotaLimiter:
             limiter = SlidingWindowLimiter(limit)
             self._limiters[principal.user_id] = limiter
         return limiter.try_acquire(principal.user_id)
+
+
+class RedisSlidingWindowLimiter:
+    """分布式滑窗限流（v0.3.0）：共享计数落 Redis Sorted Set，任一副本判定全局窗口。
+
+    为什么 Sorted Set 而不是 INCR 固定窗：固定窗在窗口边界可放行 2 倍流量；
+    ZSET 按时间戳成员实现真滑窗语义，与进程内 SlidingWindowLimiter 等价替换。
+    单次判定用 pipeline 一次往返（删过期→加成员→计数→设TTL），FakeRedis
+    与真实 Redis 均支持；超限回滚刚加入的成员，保证计数不被拒绝请求污染。
+    """
+
+    def __init__(self, client: Any, prefix: str = "agent-harness", kind: str = "quota"):
+        self._client = client
+        self._prefix = prefix.rstrip(":")
+        self._kind = kind
+
+    def _key(self, key: str) -> str:
+        return f"{self._prefix}:ratelimit:{self._kind}:{key}"
+
+    async def try_acquire(self, key: str, limit: int, window_seconds: float = 60.0) -> bool:
+        limit = max(1, int(limit))
+        now = time.time()
+        member = f"{now:.6f}:{uuid.uuid4().hex[:12]}"
+        redis_key = self._key(key)
+        pipe = self._client.pipeline(transaction=True)
+        pipe.zremrangebyscore(redis_key, 0, now - window_seconds)
+        pipe.zadd(redis_key, {member: now})
+        pipe.zcard(redis_key)
+        pipe.expire(redis_key, int(window_seconds) + 5)
+        results = await pipe.execute()
+        count = int(results[2])
+        if count > limit:
+            await self._client.zrem(redis_key, member)
+            return False
+        return True
+
+
+class RedisUserQuotaLimiter:
+    """分布式用户配额：主体自带 quota 时优先（0 表示用默认），计数跨副本共享。"""
+
+    def __init__(self, client: Any, default_per_minute: int, prefix: str = "agent-harness"):
+        self._default = max(1, default_per_minute)
+        self._limiter = RedisSlidingWindowLimiter(client, prefix=prefix, kind="quota")
+
+    async def try_acquire(self, principal: Principal) -> bool:
+        limit = principal.quota_per_minute or self._default
+        return await self._limiter.try_acquire(principal.user_id, limit)
+
+
+class RedisSessionOwners:
+    """分布式会话归属（v0.3.0）：owner 落 Redis String（SET NX 首登记胜出），跨副本一致。
+
+    语义与进程内 SessionOwners 完全一致：未登记即放行（首访问者认领），
+    非 admin 仅能访问自己登记的会话。键无 TTL：会话本身在 RedisSessionStore
+    中同样常驻，归属键与其生命周期一致；清理会话时接入方可 DEL 同名键。
+    """
+
+    def __init__(self, client: Any, prefix: str = "agent-harness"):
+        self._client = client
+        self._prefix = prefix.rstrip(":")
+
+    def _key(self, session_id: str) -> str:
+        return f"{self._prefix}:session-owner:{session_id}"
+
+    async def owner_of(self, session_id: str) -> str | None:
+        owner = await self._client.get(self._key(session_id))
+        return str(owner) if owner is not None else None
+
+    async def register(self, session_id: str, principal: Principal) -> None:
+        await self._client.set(self._key(session_id), principal.user_id, nx=True)
+
+    async def can_access(self, session_id: str, principal: Principal) -> bool:
+        if principal.has_role(ROLE_ADMIN):
+            return True
+        owner = await self.owner_of(session_id)
+        return owner is None or owner == principal.user_id
+
+    async def visible_sessions(self, session_ids: list[str], principal: Principal) -> list[str]:
+        if principal.has_role(ROLE_ADMIN):
+            return list(session_ids)
+        if not session_ids:
+            return []
+        keys = [self._key(s) for s in session_ids]
+        owners = await self._client.mget(keys)
+        return [
+            sid for sid, owner in zip(session_ids, owners, strict=False)
+            if owner is None or str(owner) == principal.user_id
+        ]
 
 
 @dataclass

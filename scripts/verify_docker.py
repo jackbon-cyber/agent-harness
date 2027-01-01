@@ -13,14 +13,14 @@ def run(cmd,timeout=600):
     return r.returncode,(r.stdout or "")+(r.stderr or "")
 def main():
     ev={"checks":{}}
-    code,out=run(["docker","build","-t","agent-harness:0.2.0","."])
+    code,out=run(["docker","build","-t","agent-harness:0.3.0","."])
     ev["build_exit"]=code; ev["build_tail"]=out.strip().splitlines()[-5:]
     ev["checks"]["build_ok"]=code==0
     assert code==0,out[-2000:]
-    code,img=run(["docker","inspect","--format","{{.Id}}","agent-harness:0.2.0"])
+    code,img=run(["docker","inspect","--format","{{.Id}}","agent-harness:0.3.0"])
     ev["image_id"]=img.strip(); ev["checks"]["image_present"]=bool(ev["image_id"])
     subprocess.run(["docker","rm","-f","ah-smoke"],capture_output=True,check=False)
-    code,out=run(["docker","run","-d","--rm","--name","ah-smoke","-e","AGENT_HARNESS_API_TOKEN=docker-token","-p","18092:8090","agent-harness:0.2.0"])
+    code,out=run(["docker","run","-d","--rm","--name","ah-smoke","-e","AGENT_HARNESS_API_TOKEN=docker-token","-p","18092:8090","agent-harness:0.3.0"])
     try:
         health=None
         for _ in range(60):

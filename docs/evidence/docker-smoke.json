@@ -1,19 +1,29 @@
 {
   "checks": {
     "build_ok": true,
+    "image_present": true,
     "health_ok": true,
     "frontend_ok": true,
     "metrics_ok": true,
     "extras_in_image": true
   },
-  "image": "agent-harness:0.2.0",
-  "image_id": "sha256:8f826e411071 (short id from docker images; container 9c6fb277b15159634375436d5cbb71098de4ef10ab6d2d95b7430b1530bc5999)",
+  "image": "agent-harness:0.3.0",
+  "build_exit": 0,
+  "image_id": "see docker images agent-harness:0.3.0",
   "health": {
     "status": "ok",
-    "auth_mode": "static_token",
     "store_backend": "jsonl",
-    "tools": ["create_note", "delete_note", "get_current_time", "sleep_seconds"]
+    "auth_mode": "static_token",
+    "tools": [
+      "create_note",
+      "delete_note",
+      "get_current_time",
+      "sleep_seconds"
+    ]
   },
-  "note": "verify_docker.py 因两次并发启动同名构建互相干扰被终止，改用已构建镜像手动冒烟：docker run -d -p 18092:8090 + /health 200 + / 200 + /metrics(401 需令牌/带令牌 200) + exec 验 redis/otel 可导入(extras-ok)，全部通过后容器已清理。",
-  "all_passed": true
+  "auth_mode": "static_token",
+  "extras_out": "extras-ok 0.3.0",
+  "verified_at": "2027-01-01T14:31:26.478384+00:00",
+  "note": "Rebuilt 0.3.0 after FRONTEND_PATH fix (pip-install path). health 200, frontend 3726 bytes console ok, metrics 200, extras-ok 0.3.0",
+  "frontend_len": 3726
 }

@@ -33,6 +33,9 @@ from agent_harness.auth import (
     ROLE_APPROVER,
     ROLE_AUDITOR,
     Principal,
+    RedisSessionOwners,
+    RedisSlidingWindowLimiter,
+    RedisUserQuotaLimiter,
     SessionOwners,
     UserQuotaLimiter,
     build_auth_provider,
@@ -59,12 +62,32 @@ from agent_harness.session import (
     SessionStore,
     new_id,
 )
-from agent_harness.storage import RedisSessionStore
+from agent_harness.storage import RedisSessionStore, create_redis_client
 from agent_harness.tools import PluginContainer, ToolRegistry
 
 logger = logging.getLogger("agent_harness.server")
 
-FRONTEND_PATH = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+def _find_frontend_path() -> Path:
+    """定位前端入口：源码直跑、pip 安装（site-packages）、Docker（/app 或工作目录）三路径兼容。
+
+    旧实现只按 __file__ 上溯一层：pip 安装后落到 site-packages，找不到仓库的
+    frontend/，首页会误走回退文案（容器实测发现）。按候选顺序取首个存在者。
+    """
+    env_path = __import__("os").environ.get("AGENT_FRONTEND_PATH", "")
+    candidates = [
+        Path(env_path) if env_path else Path("/nonexistent-frontend"),
+        Path("/app/frontend/index.html"),
+        Path.cwd() / "frontend" / "index.html",
+        Path(__file__).resolve().parent.parent / "frontend" / "index.html",
+        Path(__file__).resolve().parent / "frontend" / "index.html",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[3]
+
+
+FRONTEND_PATH = _find_frontend_path()
 MAX_BODY_BYTES = 1_000_000
 ANON_ADMIN = Principal(user_id="anonymous", roles=(ROLE_ADMIN,), auth_mode="none")
 
@@ -90,16 +113,34 @@ def _presented_token(authorization: str | None, token_query: str | None = None) 
     return token_query or ""
 
 
-def build_app(settings: Settings | None = None, *, model: Any = None, store: Any = None) -> FastAPI:
+def build_app(
+    settings: Settings | None = None,
+    *,
+    model: Any = None,
+    store: Any = None,
+    redis_client: Any = None,
+) -> FastAPI:
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level)
     if settings.otel_enabled:
         setup_tracing(settings.otel_endpoint)
-    approval_gate = ApprovalManagerGate(timeout_seconds=settings.approval_timeout_seconds)
+    # 共享 Redis 客户端：配置 AGENT_REDIS_URL 时会话/审批/限流/归属四类状态跨副本共享；
+    # 测试可注入同一 fakeredis 客户端双开两 app 模拟多副本（不需要真实 Redis）。
+    shared_redis = redis_client
+    if shared_redis is None and settings.redis_url and store is None:
+        shared_redis = create_redis_client(settings.redis_url)
+    approval_gate = ApprovalManagerGate(
+        timeout_seconds=settings.approval_timeout_seconds,
+        redis_client=shared_redis,
+        redis_prefix=settings.redis_prefix,
+    )
     registry = build_registry(settings, approval_gate=approval_gate)
     if store is None:
-        store = RedisSessionStore.from_url(settings.redis_url, prefix=settings.redis_prefix) if settings.redis_url else SessionStore(settings.data_dir)
-    store_backend = "redis" if settings.redis_url else "jsonl"
+        if shared_redis is not None:
+            store = RedisSessionStore(shared_redis, prefix=settings.redis_prefix)
+        else:
+            store = SessionStore(settings.data_dir)
+    store_backend = "redis" if shared_redis is not None else "jsonl"
 
     if model is not None:
         facade_model = model
@@ -114,8 +155,16 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
     metrics = facade.runtime.metrics
 
     auth_provider = build_auth_provider(settings.api_token, settings.api_keys_json, settings.api_keys_file)
-    quota_limiter = UserQuotaLimiter(settings.rate_limit_per_minute)
-    owners = SessionOwners()
+    distributed = shared_redis is not None
+    quota_limiter = (
+        RedisUserQuotaLimiter(shared_redis, settings.rate_limit_per_minute, prefix=settings.redis_prefix)
+        if distributed else UserQuotaLimiter(settings.rate_limit_per_minute)
+    )
+    ip_limiter = (
+        RedisSlidingWindowLimiter(shared_redis, prefix=settings.redis_prefix, kind="ip")
+        if distributed else None
+    )
+    owners = RedisSessionOwners(shared_redis, prefix=settings.redis_prefix) if distributed else SessionOwners()
     subscribers: dict[str, list[asyncio.Queue]] = {}
     rate_hits: dict[str, deque[float]] = defaultdict(deque)
     webhook = WebhookNotifier(settings.approval_webhook_url, settings.approval_webhook_secret) if settings.approval_webhook_url else None
@@ -156,12 +205,20 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
         if not principal.has_role(*roles):
             raise HTTPException(status_code=403, detail=f"需要角色: {'/'.join(roles)}")
 
-    def enforce_quota(principal: Principal) -> None:
-        if principal.quota_per_minute > 0 and not quota_limiter.try_acquire(principal):
+    async def enforce_quota(principal: Principal) -> None:
+        if principal.quota_per_minute <= 0:
+            return
+        if distributed:
+            acquired = await quota_limiter.try_acquire(principal)
+        else:
+            acquired = quota_limiter.try_acquire(principal)
+        if not acquired:
             metrics.inc("agent_harness_http_quota_limited_total")
             raise HTTPException(status_code=429, detail="用户配额超限，请稍后再试")
 
-    def rate_limited(ip: str) -> bool:
+    async def rate_limited(ip: str) -> bool:
+        if distributed:
+            return not await ip_limiter.try_acquire(ip, max(1, settings.rate_limit_per_minute))
         now = time.time()
         hits = rate_hits[ip]
         while hits and now - hits[0] > 60:
@@ -171,14 +228,36 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
         hits.append(now)
         return False
 
+    async def owners_can_access(session_id: str, principal: Principal) -> bool:
+        if distributed:
+            return await owners.can_access(session_id, principal)
+        return owners.can_access(session_id, principal)
+
+    async def owners_register(session_id: str, principal: Principal) -> None:
+        if distributed:
+            await owners.register(session_id, principal)
+        else:
+            owners.register(session_id, principal)
+
+    async def owners_visible(session_ids: list[str], principal: Principal) -> list[str]:
+        if distributed:
+            return await owners.visible_sessions(session_ids, principal)
+        return owners.visible_sessions(session_ids, principal)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        logger.info("agent-harness 启动 model=%s llm_enabled=%s tools=%s store=%s auth=%s",
+        logger.info("agent-harness 启动 model=%s llm_enabled=%s tools=%s store=%s auth=%s distributed=%s",
                     settings.llm_model, settings.llm_enabled, registry.names(), store_backend,
-                    auth_provider.mode if auth_provider else "none")
-        yield
+                    auth_provider.mode if auth_provider else "none", distributed)
+        if distributed:
+            await approval_gate.start()
+        try:
+            yield
+        finally:
+            if distributed:
+                await approval_gate.stop()
 
-    app = FastAPI(title="Agent Harness", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Agent Harness", version="0.3.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.facade = facade
     app.state.registry = registry
@@ -194,7 +273,7 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
     async def guardrail(request: Request, call_next):
         if request.url.path.startswith("/v1/"):
             ip = request.client.host if request.client else "-"
-            if rate_limited(ip):
+            if await rate_limited(ip):
                 metrics.inc("agent_harness_http_rate_limited_total")
                 return JSONResponse({"detail": "请求过于频繁，请稍后再试"}, status_code=429)
             length = request.headers.get("content-length")
@@ -216,13 +295,13 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
             "rag_enabled": settings.rag_enabled,
             "otel_enabled": settings.otel_enabled,
             "tls_enabled": settings.tls_enabled,
-            "pending_approvals": len(approval_gate.pending()),
+            "pending_approvals": len(await approval_gate.pending_async()),
         }
 
     @app.get("/v1/me")
     async def me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         principal = authenticate(authorization)
-        enforce_quota(principal)
+        await enforce_quota(principal)
         return {"user_id": principal.user_id, "roles": list(principal.roles),
                 "quota_per_minute": principal.quota_per_minute, "auth_mode": principal.auth_mode}
 
@@ -236,28 +315,28 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
     async def json_metrics(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         principal = authenticate(authorization)
         require_role(principal, ROLE_AUDITOR)
-        enforce_quota(principal)
+        await enforce_quota(principal)
         return metrics.snapshot()
 
     @app.get("/v1/audit")
     async def audit(authorization: str | None = Header(default=None), limit: int = 100) -> dict[str, Any]:
         principal = authenticate(authorization)
         require_role(principal, ROLE_AUDITOR)
-        enforce_quota(principal)
+        await enforce_quota(principal)
         records = registry.audit.records[-max(1, min(limit, 1000)):]
         return {"records": records, "total_returned": len(records)}
 
     @app.get("/v1/approvals")
     async def list_approvals(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         principal = authenticate(authorization)
-        enforce_quota(principal)
-        return {"pending": approval_gate.pending()}
+        await enforce_quota(principal)
+        return {"pending": await approval_gate.pending_async()}
 
     @app.post("/v1/approvals/{call_id}/decide")
     async def decide_approval(call_id: str, body: ApprovalDecision, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         principal = authenticate(authorization)
         require_role(principal, ROLE_APPROVER)
-        enforce_quota(principal)
+        await enforce_quota(principal)
         ok = await approval_gate.decide_with_notify(call_id, body.approved, body.reason)
         if not ok:
             raise HTTPException(status_code=404, detail=f"无待审批项: {call_id}")
@@ -266,17 +345,17 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
     @app.post("/v1/rpc")
     async def rpc(req: JsonRpcRequest, authorization: str | None = Header(default=None)) -> JSONResponse:
         principal = authenticate(authorization)
-        enforce_quota(principal)
+        await enforce_quota(principal)
         rid = req.id or new_id("req_")
         try:
             if req.method == "prompt":
                 params = PromptParams(**req.params)
-                if not owners.can_access(params.session_id, principal):
+                if not await owners_can_access(params.session_id, principal):
                     return JSONResponse({"id": rid, "error": {"code": -32000, "message": "无权访问该会话"}}, status_code=403)
                 if len(params.message) > settings.max_message_chars:
                     return JSONResponse({"id": rid, "error": {"code": -32600,
                         "message": f"消息过长: {len(params.message)} > {settings.max_message_chars}"}}, status_code=400)
-                owners.register(params.session_id, principal)
+                await owners_register(params.session_id, principal)
                 q: asyncio.Queue = asyncio.Queue()
                 subscribers.setdefault(params.session_id, []).append(q)
                 try:
@@ -298,7 +377,7 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
                 ).model_dump()})
             if req.method == "cancel":
                 params = CancelParams(**req.params)
-                if not owners.can_access(params.session_id, principal):
+                if not await owners_can_access(params.session_id, principal):
                     return JSONResponse({"id": rid, "error": {"code": -32000, "message": "无权访问该会话"}}, status_code=403)
                 ok = facade.runtime.cancel(params.session_id)
                 return JSONResponse({"id": rid, "result": {"cancelled": ok}})
@@ -316,9 +395,9 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
     @app.get("/v1/sessions/{session_id}/events")
     async def session_events(session_id: str, request: Request, authorization: str | None = Header(default=None)) -> StreamingResponse:
         principal = authenticate(authorization, request.query_params.get("token"))
-        if not owners.can_access(session_id, principal):
+        if not await owners_can_access(session_id, principal):
             raise HTTPException(status_code=403, detail="无权访问该会话")
-        enforce_quota(principal)
+        await enforce_quota(principal)
 
         async def gen():
             q: asyncio.Queue = asyncio.Queue()
@@ -341,8 +420,8 @@ def build_app(settings: Settings | None = None, *, model: Any = None, store: Any
     @app.get("/v1/sessions")
     async def list_sessions(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         principal = authenticate(authorization)
-        enforce_quota(principal)
-        return {"sessions": owners.visible_sessions(await store.list_sessions(), principal)}
+        await enforce_quota(principal)
+        return {"sessions": await owners_visible(await store.list_sessions(), principal)}
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:

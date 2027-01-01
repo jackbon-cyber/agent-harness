@@ -5,8 +5,7 @@ metadata:
   labels:
     app: agent-harness
 spec:
-  # 单机刚性约束：会话存储为本地 JSONL（进程内锁），多副本会脑裂。
-  # 扩容前必须先按 docs/INTEGRATION_GUIDE.md 第 5 节替换 SessionStore 为 DB/Redis 同接口实现。
+  # 默认单副本（未在 ConfigMap 预置 Redis）。注入 AGENT_REDIS_URL 后会话/审批/限流/归属跨副本共享，可调大 replicas（审计/SSE 仍按副本，见 docs/PRODUCTION_STATUS.md）。
   replicas: 1
   strategy:
     type: Recreate
@@ -20,7 +19,7 @@ spec:
     spec:
       containers:
         - name: agent-harness
-          image: agent-harness:0.2.0
+          image: agent-harness:0.3.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8090
