@@ -98,18 +98,19 @@ python scripts/probe_deepagents.py
 python scripts/verify_real_llm.py   # 需 LLM_API_KEY/LLM_BASE_URL 环境变量，密钥不落盘
 ```
 
-- 单元 + 端到端：37 项通过（Loop、治理校验/审批拒绝/超时/fail-closed、会话恢复、压缩快照落盘重启恢复、SubAgent、MCP 真实 stdio 子进程、鉴权 401/限流 429/体积上限、指标与审计端点）。
+- 单元 + 端到端：52 项通过（Loop、治理校验/审批拒绝/超时/fail-closed、会话恢复、压缩快照落盘重启恢复、SubAgent、MCP 真实 stdio 子进程、鉴权 401/限流 429/体积上限、指标与审计端点；新增 gaps：Redis/多用户 RBAC/直方图/笔记持久化/OTel/RAG/Webhook）。
+- 真实 Redis 跨进程（Docker redis:7）、原生 TLS 握手、阶梯压测基线（50 并发 220 QPS 零错误）、Docker 0.2.0 构建冒烟均实测通过，证据见 `docs/evidence/`。
 - 真实 LLM（`qwen-flash-2025-07-28`）：9 项检查全过 — 健康披露、鉴权 401、真实工具回合（时间文本）、多轮记忆召回（小明）、Token 计量、审计、会话落盘、SSE 首帧、JSONL 事件齐全。证据：`docs/evidence/real-llm-e2e.json`（无密钥）。详见 `docs/PRODUCTION_STATUS.md`。
 - deepagents 探针：`create_deep_agent`（0.7.58）真实创建成功，返回 `CompiledStateGraph`（含 `ainvoke`/`astream`）。
 
-## 已知限制（诚实披露，详见 docs/PRODUCTION_STATUS.md U1–U4）
+## 已知限制（诚实披露，详见 docs/PRODUCTION_STATUS.md）
 
-- `SessionStore` 为单机 JSONL（flush+fsync）文件存储：多副本部署须替换为 DB/Redis 同接口实现，`uvicorn workers=1` 边界不变。
-- `api_token` 为静态 Bearer：多用户生产须接 SSO/OAuth 替换 `server.require_auth`。
-- 自研 Metrics 无直方图桶：仅 avg/p95/max 与计数（样本上限 1000），生产监控可外置聚合。
+- 会话存储：JSONL 默认（flush+fsync），`AGENT_REDIS_URL` 启用 `RedisSessionStore` 多副本（同接口，已真实验证）；全局限流与审批 pending 仍为进程内状态，多副本审批需消息队列中转。
+- 鉴权：API Key 哈希 + RBAC（admin/user/auditor/approver）+ 配额 + 会话归属已内置（`AGENT_API_KEYS_JSON/FILE`），legacy 静态 Token 兼容为 admin；SSO/OIDC 按 `AuthProvider` 协议自接。
+- 指标：已含 Prometheus 直方图桶（bucket/count/sum）与 avg/p95/max。
 - MCP 已有真实 stdio 传输（`StdioMcpClient`）；HTTP 传输由接入方按 `McpClient` 协议实现。
 - deepagents 适配只透传已验证参数（`model/tools/system_prompt/subagents`），其余参数以安装版本文档为准。
-- 内置笔记为进程内存演示存储，真实业务须接数据库。
+- 内置笔记：`AGENT_NOTES_PATH` 文件持久化（原子写）；真实业务可按 `NoteStore` 协议接 DB。RAG 为哈希嵌入基线，语义向量库按 `VectorIndex` 协议替换。
 
 ## 文档索引（底座交付套件）
 
