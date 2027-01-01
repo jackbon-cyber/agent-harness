@@ -1,0 +1,249 @@
+# agent_harness/runtime.py
+"""第二层·执行控制层：Agent Loop / Tool Calling（文章 §五）。
+
+Loop 纪律：
+- 无工具调用 → 结束本 Turn；达 max_rounds → 强制收尾（防死循环与费用失控）；
+- 同一轮多个互不依赖的工具调用并行执行（asyncio.gather），结果按 call_id 配对回填；
+- 可恢复工具错误作为 Tool Result 反馈模型；权限错误终止本轮并审计（不交给模型）；
+- cancel_event 只取消当前 Turn，不销毁 Session（文章 §3.2）。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from agent_harness.config import Settings
+from agent_harness.context import Compactor, build_summary_messages
+from agent_harness.errors import HarnessError, ModelError, PermissionDeniedError, ToolError
+from agent_harness.messages import ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL, Message
+from agent_harness.model import ModelClient
+from agent_harness.session import (
+    EVENT_ASSISTANT_MESSAGE,
+    EVENT_TOOL_RESULT,
+    EVENT_TURN_CANCELLED,
+    EVENT_TURN_COMPLETED,
+    EVENT_TURN_STARTED,
+    EVENT_USER_MESSAGE,
+    Event,
+    SessionStore,
+    events_to_messages,
+)
+from agent_harness.tools import ToolContext, ToolRegistry
+
+logger = logging.getLogger("agent_harness.runtime")
+
+EventSink = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+@dataclass
+class TurnResult:
+    run_id: str
+    session_id: str
+    text: str
+    rounds: int
+    tool_calls_made: int
+    compacted: bool
+    cancelled: bool = False
+    error: str = ""
+
+
+@dataclass
+class AgentRuntime:
+    """单 Agent 运行时：绑定模型、工具注册表、会话存储与配置。
+
+    接入方用法：
+        runtime = AgentRuntime(settings, model, registry, store)
+        result = await runtime.run_turn(session_id, "查一下北京天气", system_prompt="...")
+    """
+
+    settings: Settings
+    model: ModelClient
+    registry: ToolRegistry
+    store: SessionStore
+    compactor: Compactor | None = None
+    _cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.compactor is None:
+            self.compactor = Compactor(
+                trigger_tokens=self.settings.compaction_trigger_tokens,
+                keep_tokens=self.settings.compaction_keep_tokens,
+                summarizer=self._summarize_history,
+            )
+
+    async def _summarize_history(self, old: list[Message]) -> str:
+        response = await self.model.complete(build_summary_messages(old))
+        return response.text.strip() or "（摘要为空，保留最近对话）"
+
+    def cancel(self, session_id: str) -> bool:
+        """取消会话当前 Turn（不删 Session 历史）。"""
+        event = self._cancel_events.get(session_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    async def run_turn(
+        self,
+        session_id: str,
+        user_text: str,
+        system_prompt: str = "You are a helpful assistant.",
+        user_id: str = "",
+        on_event: EventSink | None = None,
+    ) -> TurnResult:
+        """执行一个完整 Turn：恢复上下文 →（压缩）→ Loop → 落事件日志。"""
+        from agent_harness.session import new_id
+
+        run_id = new_id("run_")
+        cancel_event = asyncio.Event()
+        self._cancel_events[session_id] = cancel_event
+        started = time.time()
+        try:
+            await self.store.append(session_id, Event(type=EVENT_TURN_STARTED, data={"run_id": run_id}))
+            await self.store.append(session_id, Event(type=EVENT_USER_MESSAGE, data={"content": user_text}))
+            await self._emit(on_event, {"type": "turn_started", "run_id": run_id, "session_id": session_id})
+
+            history, incomplete = await self._load_history(session_id)
+            messages: list[Message] = [Message(role=ROLE_SYSTEM, content=system_prompt)] + history
+            assert self.compactor is not None
+            messages, compacted = await self.compactor.compact_if_needed(messages)
+
+            result = await self._loop(session_id, run_id, messages, user_id, cancel_event, on_event)
+            result.compacted = compacted
+            if cancel_event.is_set():
+                await self.store.append(session_id, Event(type=EVENT_TURN_CANCELLED, data={"run_id": run_id}))
+            else:
+                await self.store.append(session_id, Event(type=EVENT_TURN_COMPLETED, data={"run_id": run_id, "rounds": result.rounds}))
+            logger.info("turn done session=%s run=%s rounds=%s cost_ms=%s incomplete_history=%s",
+                        session_id, run_id, result.rounds, int((time.time() - started) * 1000), incomplete)
+            return result
+        finally:
+            self._cancel_events.pop(session_id, None)
+
+    async def _load_history(self, session_id: str) -> tuple[list[Message], bool]:
+        events = await self.store.read_events(session_id)
+        messages, incomplete = events_to_messages(events)
+        return messages, incomplete
+
+    async def _emit(self, sink: EventSink | None, payload: dict[str, Any]) -> None:
+        if sink is not None:
+            try:
+                await sink(payload)
+            except Exception:  # 事件通道失败不能影响主循环，仅记录
+                logger.exception("event sink failed: %s", payload.get("type"))
+
+    async def _loop(
+        self,
+        session_id: str,
+        run_id: str,
+        messages: list[Message],
+        user_id: str,
+        cancel_event: asyncio.Event,
+        on_event: EventSink | None,
+    ) -> TurnResult:
+        tool_calls_made = 0
+        rounds = 0
+        for round_no in range(1, self.settings.max_rounds + 1):
+            rounds = round_no
+            if cancel_event.is_set():
+                return TurnResult(run_id, session_id, "", rounds, tool_calls_made, False, cancelled=True)
+            try:
+                response = await self.model.complete(messages, tools=self.registry.schemas(), cancel_event=cancel_event)
+            except ModelError as exc:
+                return TurnResult(run_id, session_id, f"模型调用失败：{exc}", rounds, tool_calls_made, False, error=str(exc))
+            assistant = Message(role=ROLE_ASSISTANT, content=response.text, tool_calls=response.tool_calls)
+            messages.append(assistant)
+            await self.store.append(
+                session_id,
+                Event(type=EVENT_ASSISTANT_MESSAGE, data={
+                    "content": response.text,
+                    "tool_calls": [{"call_id": c.call_id, "name": c.name, "arguments": c.arguments} for c in response.tool_calls],
+                }),
+            )
+            await self._emit(on_event, {"type": "assistant", "run_id": run_id, "round": round_no, "text": response.text,
+                                        "tool_calls": [c.name for c in response.tool_calls]})
+            if not response.tool_calls:
+                return TurnResult(run_id, session_id, response.text, rounds, tool_calls_made, False)
+            # 同轮工具调用并行执行，逐个按 call_id 配对回填
+            outcomes = await asyncio.gather(
+                *[self._execute_one(session_id, call, user_id, cancel_event, on_event) for call in response.tool_calls],
+                return_exceptions=True,
+            )
+            tool_calls_made += len(response.tool_calls)
+            for call, outcome in zip(response.tool_calls, outcomes):
+                if isinstance(outcome, PermissionDeniedError):
+                    return TurnResult(run_id, session_id, f"工具调用被拒绝：{outcome}", rounds, tool_calls_made, False, error=str(outcome))
+                if isinstance(outcome, ToolError):
+                    content = f"工具错误（可重试）: {outcome}"
+                elif isinstance(outcome, BaseException):
+                    content = f"工具错误（可重试）: {outcome}"
+                else:
+                    content = _stringify(outcome)
+                tool_message = Message(role=ROLE_TOOL, content=content, tool_call_id=call.call_id, name=call.name)
+                messages.append(tool_message)
+                await self.store.append(
+                    session_id,
+                    Event(type=EVENT_TOOL_RESULT, data={"tool_call_id": call.call_id, "name": call.name, "content": content}),
+                )
+        return TurnResult(run_id, session_id, "已达到最大循环次数，任务强制收尾。", rounds, tool_calls_made, False,
+                          error=f"超过 max_rounds={self.settings.max_rounds}")
+
+    async def _execute_one(self, session_id: str, call: Any, user_id: str, cancel_event: asyncio.Event, on_event: EventSink | None) -> Any:
+        await self._emit(on_event, {"type": "tool_call", "session_id": session_id, "tool": call.name, "call_id": call.call_id, "arguments": call.arguments})
+        context = ToolContext(session_id=session_id, user_id=user_id, cancel_event=cancel_event)
+        try:
+            result = await self.registry.execute(call, context)
+        except PermissionDeniedError:
+            raise
+        except ToolError as exc:
+            if not exc.recoverable:
+                raise PermissionDeniedError(str(exc)) from exc
+            return exc
+        await self._emit(on_event, {"type": "tool_result", "session_id": session_id, "tool": call.name, "call_id": call.call_id})
+        return result
+
+    async def ask(self, session_id: str, text: str, **kwargs: Any) -> TurnResult:
+        """run_turn 的别名，供简单接入方使用。"""
+        return await self.run_turn(session_id, text, **kwargs)
+
+
+def _stringify(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+class HarnessFacade:
+    """门面：接入方一行构造完整运行时（模型未配置密钥时报错而非静默降级）。"""
+
+    def __init__(self, settings: Settings, registry: ToolRegistry, store: SessionStore | None = None, model: ModelClient | None = None):
+        self.settings = settings
+        self.registry = registry
+        self.store = store or SessionStore(settings.data_dir)
+        if model is not None:
+            self.model = model
+        elif settings.llm_enabled:
+            from agent_harness.model import OpenAICompatibleModel
+
+            self.model = OpenAICompatibleModel(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key,
+                model=settings.llm_model,
+                timeout_seconds=settings.llm_timeout_seconds,
+            )
+        else:
+            raise HarnessError(
+                "未配置 LLM_API_KEY 且未注入 model：请设置环境变量 LLM_API_KEY，"
+                "或注入 FakeModel（仅测试）、或完成真实模型配置。禁止静默降级。"
+            )
+        self.runtime = AgentRuntime(settings=settings, model=self.model, registry=registry, store=self.store)
+
+    async def prompt(self, session_id: str, text: str, **kwargs: Any) -> TurnResult:
+        return await self.runtime.run_turn(session_id, text, **kwargs)
